@@ -260,12 +260,13 @@ struct TaskBoardView: View {
 
         do {
             async let tasksResponse = client.fetchMemory(key: "tasks")
-            async let workLogResponse = client.fetchMemory(key: TaskBoardParser.todayWorkLogKey())
             async let stateResponse = client.fetchRuntimeState(deviceId: settings.deviceId)
 
+            let state = try await stateResponse
+            let workLogKey = state.todayWorkLogKey ?? TaskBoardParser.todayWorkLogKey()
+            async let workLogResponse = client.fetchMemory(key: workLogKey)
             let tasks = try await tasksResponse
             let workLog = try? await workLogResponse
-            let state = try await stateResponse
 
             let parsed = TaskBoardParser.parse(
                 tasksMarkdown: tasks.content,
@@ -417,11 +418,11 @@ enum TaskBoardParser {
         )
     }
 
-    static func todayWorkLogKey(now: Date = Date()) -> String {
+    static func todayWorkLogKey(now: Date = Date(), timeZone: TimeZone = .current) -> String {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy_MM_dd"
         return "work_log_\(formatter.string(from: now))"
     }

@@ -214,12 +214,11 @@ struct RoutinePlanItem: Equatable {
         guard !trimmed.contains("None yet") else { return nil }
         guard !trimmed.hasPrefix("- Last updated from:") else { return nil }
         let body = String(trimmed.dropFirst(2))
-        let parts = body.split(separator: ":", maxSplits: 1).map(String.init)
-        let title = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !title.isEmpty else { return nil }
-        let description = parts.count > 1
-            ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
-            : ""
+        let parts = body.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let title = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return nil
+        }
+        let description = parts.dropFirst().first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return RoutinePlanItem(
             title: title,
             description: description,

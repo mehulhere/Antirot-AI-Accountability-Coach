@@ -118,3 +118,4 @@
 - Set a test account to a non-UTC IANA timezone, write memory around local midnight, then verify the local-day log/stats key, provider-independent canonical save, and snapshot restore of both memory and runtime alarm generation on a PostgreSQL-backed environment.
 - After deploying the backend prompt changes, rerun both enabled LLM suites through LLM-33 and verify the Crof quality judge completes successfully.
 - Review Crof case LLM-19 and verify repeated ownership demands fail `nonRoboticConversation`, while low empathy alone remains diagnostic and cannot fail a case.
+- On an iPhone running iOS 17, sync a backend alarm with a fractional timestamp. On iOS and Android, speak continuously for 60 seconds and verify recording stops. Reopen the Android voice message after refreshing the view and verify playback works.

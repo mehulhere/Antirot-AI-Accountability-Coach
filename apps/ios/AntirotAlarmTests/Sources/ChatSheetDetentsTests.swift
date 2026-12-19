@@ -203,4 +203,10 @@ final class ChatSheetDetentsTests: XCTestCase {
         XCTAssertTrue(RoutinePlanItem.parseMarkdown(content).isEmpty)
         XCTAssertTrue(RoutinePlanItem.defaultItems.isEmpty)
     }
+
+    func testRoutineParserSkipsEntriesWithoutATitle() {
+        let content = "## Personalized Categories\n- :\n- : Missing title\n- Gym: Lift\n"
+
+        XCTAssertEqual(RoutinePlanItem.parseMarkdown(content).map(\.title), ["Gym"])
+    }
 }

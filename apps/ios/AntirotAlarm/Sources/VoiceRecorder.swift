@@ -94,6 +94,10 @@ final class VoiceRecorder: NSObject, ObservableObject {
 
         let now = Date()
         let elapsed = now.timeIntervalSince(startedAt)
+        if elapsed >= Vad.hardClipDuration {
+            finishSegment()
+            return
+        }
         let averagePower = recorder.averagePower(forChannel: 0)
         let peakPower = recorder.peakPower(forChannel: 0)
 
@@ -107,9 +111,7 @@ final class VoiceRecorder: NSObject, ObservableObject {
         let hasSettledSilence = silenceDuration >= Vad.settledSilenceDuration
         let shouldPreferFlush = elapsed >= Vad.preferredClipDuration && hasSettledSilence
         let shouldMinimumFlush = hasEnoughAudio && hasSettledSilence
-        let shouldHardFlush = elapsed >= Vad.hardClipDuration
-
-        if shouldHardFlush || shouldPreferFlush || shouldMinimumFlush {
+        if shouldPreferFlush || shouldMinimumFlush {
             finishSegment()
         } else if elapsed >= Vad.minimumClipDuration + Vad.fallbackSpeechWindow && lastVoiceAt == startedAt {
             finishSegment()

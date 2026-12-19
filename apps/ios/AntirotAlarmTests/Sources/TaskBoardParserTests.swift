@@ -55,9 +55,10 @@ final class TaskBoardParserTests: XCTestCase {
         XCTAssertEqual(snapshot.pending.map(\.title), ["Write tests"])
     }
 
-    func testTodayWorkLogKeyUsesUtcDate() {
-        let date = Date(timeIntervalSince1970: 1_786_284_000)
+    func testTodayWorkLogFallbackUsesLocalDate() throws {
+        let date = try Date.ISO8601FormatStyle().parse("2026-08-09T19:30:00Z")
+        let timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
 
-        XCTAssertEqual(TaskBoardParser.todayWorkLogKey(now: date), "work_log_2026_08_09")
+        XCTAssertEqual(TaskBoardParser.todayWorkLogKey(now: date, timeZone: timeZone), "work_log_2026_08_10")
     }
 }

@@ -20,6 +20,13 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(url.absoluteString, "https://api.antirot.org/api/v1/health")
     }
 
+    func testDecoderAcceptsBackendTimestampsWithAndWithoutFractionalSeconds() throws {
+        let json = Data(#"["2026-07-05T08:00:00Z", "2026-07-05T08:00:00.123456Z"]"#.utf8)
+        let dates = try JSONDecoder.antirot.decode([Date].self, from: json)
+
+        XCTAssertEqual(dates[1].timeIntervalSince(dates[0]), 0.123456, accuracy: 0.000001)
+    }
+
     func testTransportErrorIncludesActionableDetails() {
         let error = APIClient.APIError.transportFailed(
             url: "https://api.antirot.org/v1/auth/google",

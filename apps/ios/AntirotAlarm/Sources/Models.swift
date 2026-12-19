@@ -222,6 +222,7 @@ struct ChatCoachResponse: Codable {
 struct RuntimeStateResponse: Codable {
     var ok: Bool?
     var runtimeState: RuntimeStatePayload?
+    var todayWorkLogKey: String?
 }
 
 struct OnboardingProfileRequest: Codable {

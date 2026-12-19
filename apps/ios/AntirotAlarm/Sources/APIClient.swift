@@ -459,7 +459,17 @@ private extension Data {
 extension JSONDecoder {
     static var antirot: JSONDecoder {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let timestamp = try container.decode(String.self)
+            if let precise = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(timestamp) {
+                return precise
+            }
+            if let wholeSeconds = try? Date.ISO8601FormatStyle().parse(timestamp) {
+                return wholeSeconds
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected an ISO 8601 timestamp")
+        }
         return decoder
     }
 }
