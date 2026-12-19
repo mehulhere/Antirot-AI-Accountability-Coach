@@ -34,7 +34,16 @@ final class CoachViewModel: ObservableObject {
         recorder.isRecording
     }
 
-    func resetConversation() {
+    private(set) var isSessionActive = true
+
+    // Requests may outlive the signed-in view. Retire this model permanently on logout.
+    func endSession() {
+        isSessionActive = false
+        emotionResetTask?.cancel()
+        audioPlayer?.stop()
+        audioPlayer = nil
+        recorder.discardSession()
+        reconcileAlarms = nil
         pendingChatMessages.removeAll()
         pendingVoiceSegments.removeAll()
         chatQueueProcessing = false
@@ -42,16 +51,18 @@ final class CoachViewModel: ObservableObject {
         draft = ""
         isSending = false
         statusText = "Ready"
-        messages = [
-            CoachMessage(
-                role: .system,
-                text: "Conversation reset."
-            )
-        ]
-        recordDiagnosticEvent(kind: "conversation.reset", summary: "Conversation reset.")
+        isSpeaking = false
+        runtimeState = "unknown"
+        runtimeMetadata = nil
+        isBackendReachable = nil
+        coachEmotion = .watching
+        showConfetti = false
+        messages.removeAll()
+        diagnosticEvents.removeAll()
     }
 
     func handleQuickAction(_ action: CoachQuickAction, client: APIClient) async {
+        guard isSessionActive else { return }
         if action.fillsDraft {
             draft = action.message
             statusText = "Finish the sentence"
@@ -69,9 +80,11 @@ final class CoachViewModel: ObservableObject {
     }
 
     func refreshRuntimeState(client: APIClient, deviceId: String) async {
+        guard isSessionActive else { return }
         let previous = runtimeState
         do {
             let response = try await client.fetchRuntimeState(deviceId: deviceId)
+            guard isSessionActive else { return }
             isBackendReachable = true
             if let payload = response.runtimeState, let nextState = payload.state, !nextState.isEmpty {
                 runtimeState = nextState
@@ -85,6 +98,7 @@ final class CoachViewModel: ObservableObject {
                 )
             }
         } catch {
+            guard isSessionActive else { return }
             isBackendReachable = false
             recordDiagnosticEvent(
                 kind: "state.refresh_failed",
@@ -125,6 +139,7 @@ final class CoachViewModel: ObservableObject {
     }
 
     func toggleVoice(client: APIClient) async {
+        guard isSessionActive else { return }
         if recorder.isRecording {
             guard let url = recorder.stop() else { return }
             recordDiagnosticEvent(kind: "voice.stop", summary: "Voice recording stopped.")
@@ -135,6 +150,7 @@ final class CoachViewModel: ObservableObject {
                     await self?.enqueueVoiceSegment(url: url, client: client)
                 }
             }
+            guard isSessionActive else { return }
             statusText = recorder.isRecording ? "Listening: gentle VAD waits for a useful clip" : (recorder.lastError ?? "Mic unavailable")
             recordDiagnosticEvent(
                 kind: recorder.isRecording ? "voice.start" : "voice.failed",
@@ -144,6 +160,7 @@ final class CoachViewModel: ObservableObject {
     }
 
     func playVoiceMessage(_ url: URL) {
+        guard isSessionActive else { return }
         guard FileManager.default.fileExists(atPath: url.path) else {
             statusText = "Voice file missing"
             messages.append(CoachMessage(
@@ -177,7 +194,7 @@ final class CoachViewModel: ObservableObject {
 
     func send(_ text: String, visibleText: String? = nil, client: APIClient) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard isSessionActive, !trimmed.isEmpty else { return }
         let visible = visibleText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let visibleText: String?
         if let visible {
@@ -213,12 +230,14 @@ final class CoachViewModel: ObservableObject {
 
             do {
                 let response = try await client.chat(message: queued.text, requestId: queued.requestId)
+                guard isSessionActive else { return }
                 messages.append(CoachMessage(role: .coach, text: response.reply))
                 statusText = "Ready"
                 recordDiagnosticEvent(kind: "chat.reply", summary: "Coach reply received.", detail: response.reply)
                 applyRuntimeState(from: response)
                 if let reconcileAlarms {
                     await reconcileAlarms()
+                    guard isSessionActive else { return }
                 }
                 applyEmotion(from: response)
                 if let preface = response.voicePreface?.trimmingCharacters(in: .whitespacesAndNewlines), !preface.isEmpty {
@@ -227,6 +246,7 @@ final class CoachViewModel: ObservableObject {
                     await speak(response.reply, client: client)
                 }
             } catch {
+                guard isSessionActive else { return }
                 statusText = "Chat failed"
                 messages.append(CoachMessage(role: .system, text: error.localizedDescription))
                 recordDiagnosticEvent(kind: "chat.failed", summary: "Chat failed.", detail: error.localizedDescription)
@@ -241,6 +261,7 @@ final class CoachViewModel: ObservableObject {
     }
 
     private func enqueueVoiceSegment(url: URL, client: APIClient) async {
+        guard isSessionActive else { return }
         pendingVoiceSegments.append(url)
         await processVoiceQueue(client: client)
     }
@@ -256,10 +277,12 @@ final class CoachViewModel: ObservableObject {
 
             do {
                 let response = try await client.transcribeAudio(fileURL: url)
+                guard isSessionActive else { return }
                 messages.append(CoachMessage(role: .user, text: "Voice message", audioFileURL: url))
                 recordDiagnosticEvent(kind: "voice.transcribed", summary: "Voice segment transcribed.", detail: response.text)
                 await send(response.text, visibleText: "", client: client)
             } catch {
+                guard isSessionActive else { return }
                 statusText = "Voice failed"
                 messages.append(CoachMessage(
                     role: .system,
@@ -285,6 +308,7 @@ final class CoachViewModel: ObservableObject {
 
         do {
             let response = try await client.synthesizeSpeech(text: text)
+            guard isSessionActive else { return }
             guard let data = response.audioData else {
                 isSpeaking = false
                 return
@@ -293,6 +317,7 @@ final class CoachViewModel: ObservableObject {
             audioPlayer?.prepareToPlay()
             audioPlayer?.play()
         } catch {
+            guard isSessionActive else { return }
             statusText = "Text only"
         }
 
@@ -300,6 +325,7 @@ final class CoachViewModel: ObservableObject {
     }
 
     func recordDiagnosticEvent(kind: String, summary: String, detail: String? = nil) {
+        guard isSessionActive else { return }
         diagnosticEvents.append(ReportEventPayload(
             at: Date(),
             kind: kind,

@@ -46,6 +46,8 @@ public class MainActivity extends android.app.Activity {
     private LinearLayout quickActionRow;
     private LinearLayout root;
     private boolean showDeveloperSettings = false;
+    private long coachSession;
+    private AlertDialog namePrompt;
     private boolean namePromptSent = false;
     private String onboardingName = "";
     private String runtimeState = "unknown";
@@ -93,14 +95,37 @@ public class MainActivity extends android.app.Activity {
 
     @Override
     protected void onDestroy() {
-        releaseVoicePlayer();
-        File recording = voiceRecorder.stop();
-        if (recording != null) {
-            recording.delete();
-        }
-        voiceMessages.forEach(File::delete);
-        speechQueue.forEach(File::delete);
+        clearCoachSession();
         super.onDestroy();
+    }
+
+    private void clearCoachSession() {
+        // Invalidate callbacks before deleting the clips they may still be processing.
+        coachSession++;
+        releaseVoicePlayer();
+        deleteClip(voiceRecorder.stop());
+        voiceMessages.forEach(MainActivity::deleteClip);
+        speechQueue.forEach(MainActivity::deleteClip);
+        voiceMessages.clear();
+        speechQueue.clear();
+        chatQueue.clear();
+        chatQueueProcessing = false;
+        speechQueueProcessing = false;
+        coachLog.setLength(0);
+        coachDraft.setText("");
+        runtimeState = "unknown";
+        onboardingName = "";
+        namePromptSent = false;
+        if (namePrompt != null) {
+            namePrompt.dismiss();
+            namePrompt = null;
+        }
+    }
+
+    private static void deleteClip(File clip) {
+        if (clip != null && !clip.delete() && clip.exists()) {
+            System.err.println("🔴 FALLBACK: voice clip deletion failed - Reason: file could not be removed - Impact: a temporary recording may remain on this device");
+        }
     }
 
     private ScrollView buildView() {
@@ -280,10 +305,14 @@ public class MainActivity extends android.app.Activity {
             appendCoach("you", queued.visibleMessage);
         }
         status.setText(chatQueue.isEmpty() ? "Thinking" : "Thinking (" + chatQueue.size() + " queued)");
+        long session = coachSession;
         new AntirotApiClient(this).chat(message, queued.requestId, new AntirotApiClient.ChatCallback() {
             @Override
             public void onChat(String reply, String nextRuntimeState) {
                 runOnUiThread(() -> {
+                    if (session != coachSession) {
+                        return;
+                    }
                     appendCoach("coach", reply);
                     if (nextRuntimeState != null && !nextRuntimeState.trim().isEmpty()) {
                         runtimeState = nextRuntimeState.trim();
@@ -298,6 +327,9 @@ public class MainActivity extends android.app.Activity {
             @Override
             public void onResult(String message) {
                 runOnUiThread(() -> {
+                    if (session != coachSession) {
+                        return;
+                    }
                     status.setText(message);
                     appendCoach("system", message);
                     chatQueueProcessing = false;
@@ -332,7 +364,12 @@ public class MainActivity extends android.app.Activity {
         }
 
         try {
+            long session = coachSession;
             voiceRecorder.start(file -> runOnUiThread(() -> {
+                if (session != coachSession) {
+                    deleteClip(file);
+                    return;
+                }
                 voiceButton.setText("Speak");
                 transcribeAndSend(file);
             }));
@@ -353,25 +390,28 @@ public class MainActivity extends android.app.Activity {
             return;
         }
         speechQueueProcessing = true;
-        File file = speechQueue.poll();
-        status.setText(speechQueue.isEmpty() ? "Transcribing" : "Transcribing (" + speechQueue.size() + " queued)");
+        long session = coachSession;
+        // Keep the active clip in the queue so logout can delete it immediately.
+        File file = speechQueue.element();
+        int queued = speechQueue.size() - 1;
+        status.setText(queued == 0 ? "Transcribing" : "Transcribing (" + queued + " queued)");
         new AntirotApiClient(this).transcribeAudio(file, text -> runOnUiThread(() -> {
-            if (isDestroyed()) {
-                file.delete();
+            if (session != coachSession) {
                 return;
             }
+            speechQueue.remove();
             String trimmed = text == null ? "" : text.trim();
             if (trimmed.startsWith("🔴 FALLBACK:")) {
                 status.setText(trimmed);
                 appendCoach("system", trimmed);
-                file.delete();
+                deleteClip(file);
                 speechQueueProcessing = false;
                 processSpeechQueue();
                 return;
             }
             if (trimmed.isEmpty()) {
                 status.setText("No speech detected.");
-                file.delete();
+                deleteClip(file);
                 speechQueueProcessing = false;
                 processSpeechQueue();
                 return;
@@ -384,10 +424,14 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void refreshRuntimeState() {
+        long session = coachSession;
         new AntirotApiClient(this).fetchRuntimeState(new AntirotApiClient.RuntimeStateCallback() {
             @Override
             public void onRuntimeState(String state) {
                 runOnUiThread(() -> {
+                    if (session != coachSession) {
+                        return;
+                    }
                     runtimeState = state == null || state.trim().isEmpty() ? "unknown" : state.trim();
                     setContentView(buildView());
                     status.setText("State refreshed: " + runtimeState);
@@ -398,6 +442,9 @@ public class MainActivity extends android.app.Activity {
             @Override
             public void onResult(String message) {
                 runOnUiThread(() -> {
+                    if (session != coachSession) {
+                        return;
+                    }
                     runtimeState = "unknown";
                     renderQuickActions();
                     if (status != null) {
@@ -412,12 +459,16 @@ public class MainActivity extends android.app.Activity {
         if (namePromptSent || (!"onboarding".equals(runtimeState) && !"unknown".equals(runtimeState))) {
             return;
         }
+        long session = coachSession;
         EditText input = input("Name", onboardingName);
-        new AlertDialog.Builder(this)
+        namePrompt = new AlertDialog.Builder(this)
                 .setTitle("Your name")
                 .setMessage("The rest can be handled by voice.")
                 .setView(input)
                 .setPositiveButton("Continue", (dialog, which) -> {
+                    if (session != coachSession) {
+                        return;
+                    }
                     String name = input.getText().toString().trim();
                     if (name.isEmpty()) {
                         status.setText("Add the user's name first.");
@@ -427,6 +478,9 @@ public class MainActivity extends android.app.Activity {
                     onboardingName = name;
                     namePromptSent = true;
                     new AntirotApiClient(this).saveOnboardingProfile(name, reply -> runOnUiThread(() -> {
+                        if (session != coachSession) {
+                            return;
+                        }
                         if (reply.startsWith("🔴 FALLBACK:")) {
                             namePromptSent = false;
                             status.setText(reply);
@@ -498,7 +552,44 @@ public class MainActivity extends android.app.Activity {
 
     private void registerDevice() {
         saveSettings();
-        new AntirotApiClient(this).registerDevice(message -> runOnUiThread(() -> status.setText(message)));
+        new AntirotApiClient(this).registerDevice(registrationCallback(false));
+    }
+
+    private AntirotApiClient.RegistrationCallback registrationCallback(boolean googleSignIn) {
+        long session = coachSession;
+        return new AntirotApiClient.RegistrationCallback() {
+            @Override
+            public void onRegistered(String deviceToken) {
+                runOnUiThread(() -> {
+                    if (session != coachSession) {
+                        return;
+                    }
+                    if (!deviceToken.isEmpty()) {
+                        settings.setApiToken(deviceToken);
+                    }
+                    settings.setRegistered(true);
+                    if (googleSignIn) {
+                        clearCoachSession();
+                        serverUrl = null;
+                        apiToken = null;
+                        setContentView(buildView());
+                        AlarmSyncWorker.schedule(MainActivity.this);
+                        AlarmSyncWorker.runNow(MainActivity.this);
+                        refreshRuntimeState();
+                    }
+                    status.setText(googleSignIn ? "Signed in with Google" : "Registered device");
+                });
+            }
+
+            @Override
+            public void onResult(String message) {
+                runOnUiThread(() -> {
+                    if (session == coachSession) {
+                        status.setText(message);
+                    }
+                });
+            }
+        };
     }
 
     private void signInWithGoogle() {
@@ -527,14 +618,7 @@ public class MainActivity extends android.app.Activity {
                 return;
             }
             status.setText("Completing Google sign-in...");
-            new AntirotApiClient(this).signInWithGoogle(idToken, message -> runOnUiThread(() -> {
-                status.setText(message);
-                if (!message.startsWith("🔴 FALLBACK:")) {
-                    AlarmSyncWorker.schedule(this);
-                    AlarmSyncWorker.runNow(this);
-                    refreshRuntimeState();
-                }
-            }));
+            new AntirotApiClient(this).signInWithGoogle(idToken, registrationCallback(true));
         } catch (ApiException error) {
             status.setText("Google sign-in failed: " + error.getStatusCode());
         }
@@ -682,11 +766,12 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void resetBackendSession() {
+        clearCoachSession();
         settings.resetBackendSession();
         serverUrl = null;
         apiToken = null;
-        status.setText("Backend session reset. Sign in with Google again.");
         setContentView(buildView());
+        status.setText("Backend session reset. Sign in with Google again.");
     }
 
     @Override

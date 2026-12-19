@@ -131,6 +131,13 @@ assert.match(androidSettings, /SECURE_PREFS\s*=\s*"antirot_secure"/u, "encrypted
 assert.match(androidSettings, /legacy\.edit\(\)\.clear\(\)\.commit\(\)/u, "plaintext preferences must be deleted after migration");
 assert.match(androidGradle, /play-services-auth/u, "Android production sign-in must include Google authentication");
 assert.match(androidGradle, /work-runtime/u, "Android must include autonomous background alarm synchronization");
+const iosSettingsView = await read("apps/ios/AntirotAlarm/Sources/SettingsView.swift");
+assert.match(iosSettingsView, /coach\.endSession\(\)\s+settings\.resetBackendSession\(\)/u, "iOS logout must retire the coach before resetting credentials");
+assert.match(androidMain, /clearCoachSession\(\);\s+settings\.resetBackendSession\(\);/u, "Android logout must retire chat and audio before resetting credentials");
+const transcription = androidMain.slice(androidMain.indexOf(".transcribeAudio(file,"), androidMain.indexOf("private void refreshRuntimeState"));
+assert.match(transcription, /if \(session != coachSession\) \{\s*return;\s*\}[\s\S]*sendCoachMessage/u, "a delayed Android transcript must not enter the new account's chat");
+assert.doesNotMatch(androidApi.slice(androidApi.indexOf("private String request(")), /settings\.getApiToken\(/u, "Android worker threads must not adopt a later login's credentials");
+
 const atomicBatch = asyncFunctionBody(backendLlm, "execute_tool_batch_atomically");
 assert.equal((atomicBatch.match(/client\.transaction\(\)/gu) || []).length, 1, "one provider tool batch must use one database transaction");
 assert.match(atomicBatch, /for \(call, decoded\)[\s\S]*transaction\.rollback\(\)[\s\S]*transaction\.commit\(\)/u, "a failed tool must roll back the whole batch before the sole commit");

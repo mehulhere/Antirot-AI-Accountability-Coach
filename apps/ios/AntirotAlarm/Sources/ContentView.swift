@@ -9,6 +9,7 @@ struct ContentView: View {
         Group {
             if settings.registered {
                 MainTabView()
+                    .id(settings.deviceId)
             } else {
                 LoginView()
             }
@@ -21,5 +22,4 @@ struct ContentView: View {
     ContentView()
         .environmentObject(SettingsStore())
         .environmentObject(AlarmCenter())
-        .environmentObject(CoachViewModel())
 }

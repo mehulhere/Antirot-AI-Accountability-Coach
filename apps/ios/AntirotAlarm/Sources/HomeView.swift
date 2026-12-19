@@ -272,6 +272,7 @@ private extension HomeView {
     }
 
     func sendNameOnboarding() async {
+        guard coach.isSessionActive else { return }
         let name = onboardingName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             showNamePrompt = true
@@ -281,12 +282,14 @@ private extension HomeView {
         let timezone = TimeZone.current.identifier
         do {
             let response = try await client.saveOnboardingProfile(name: name, timezone: timezone)
+            guard coach.isSessionActive else { return }
             settings.onboardingNameSent = true
             showNamePrompt = false
             coach.messages.append(CoachMessage(role: .coach, text: response.reply))
             coach.recordDiagnosticEvent(kind: "onboarding.profile_saved", summary: "Onboarding profile captured.")
             await coach.refreshRuntimeState(client: client, deviceId: settings.deviceId)
         } catch {
+            guard coach.isSessionActive else { return }
             settings.onboardingNameSent = false
             showNamePrompt = true
             coach.recordDiagnosticEvent(kind: "onboarding.profile_failed", summary: "Onboarding profile failed.", detail: error.localizedDescription)

@@ -15,6 +15,8 @@ final class VoiceRecorder: NSObject, ObservableObject {
     @Published private(set) var isRecording = false
     @Published var lastError: String?
 
+    private var sessionFiles: Set<URL> = []
+    private var isDiscarded = false
     private var recorder: AVAudioRecorder?
     private var currentURL: URL?
     private var startedAt: Date?
@@ -24,7 +26,9 @@ final class VoiceRecorder: NSObject, ObservableObject {
 
     func start(onSegmentReady: ((URL) -> Void)? = nil) async {
         lastError = nil
-        guard await requestMicrophonePermission() else {
+        let permitted = await requestMicrophonePermission()
+        guard !isDiscarded else { return }
+        guard permitted else {
             lastError = "Microphone permission is required for voice check-ins."
             return
         }
@@ -36,6 +40,7 @@ final class VoiceRecorder: NSObject, ObservableObject {
 
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("antirot-voice-\(UUID().uuidString).m4a")
+            sessionFiles.insert(url)
             let settings: [String: Any] = [
                 AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
                 AVSampleRateKey: 44_100,
@@ -77,6 +82,21 @@ final class VoiceRecorder: NSObject, ObservableObject {
         currentURL = nil
         deactivateAudioSession()
         return finishedURL
+    }
+
+    func discardSession() {
+        isDiscarded = true
+        _ = stop()
+        lastError = nil
+        // Includes clips still queued or being transcribed, before they have a chat row.
+        for url in sessionFiles where FileManager.default.fileExists(atPath: url.path) {
+            do {
+                try FileManager.default.removeItem(at: url)
+            } catch {
+                print("🔴 FALLBACK: voice clip deletion failed - Reason: \(error.localizedDescription) - Impact: a temporary recording may remain on this device")
+            }
+        }
+        sessionFiles.removeAll()
     }
 
     private func startGentleVadTimer() {

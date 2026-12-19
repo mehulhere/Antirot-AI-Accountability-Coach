@@ -19,35 +19,37 @@ import java.util.List;
 public class AntirotApiClient {
     static final int CHAT_READ_TIMEOUT_MS = 60_000;
     static final long MAX_AUDIO_UPLOAD_BYTES = 25L * 1024L * 1024L;
-    private final SettingsStore settings;
+    // A queued request must never pick up a later login's credentials on its worker thread.
+    private final String serverUrl;
+    private final String apiToken;
+    private final String deviceId;
 
     public AntirotApiClient(Context context) {
-        settings = new SettingsStore(context);
+        SettingsStore settings = new SettingsStore(context);
+        serverUrl = settings.getServerUrl();
+        apiToken = settings.getApiToken();
+        deviceId = settings.getDeviceId();
     }
 
-    public void registerDevice(Callback callback) {
+    public void registerDevice(RegistrationCallback callback) {
         runAsync(() -> {
             JSONObject body = new JSONObject();
-            body.put("deviceId", settings.getDeviceId());
+            body.put("deviceId", deviceId);
             body.put("platform", "android");
             body.put("appVersion", "0.1.0");
             body.put("notificationCapability", "foreground_alarm");
             body.put("usageCapability", "recent_summary");
             String text = request("POST", "/v1/devices/register", body);
             String deviceToken = new JSONObject(text).optString("deviceToken", "");
-            if (!deviceToken.isEmpty()) {
-                settings.setApiToken(deviceToken);
-            }
-            settings.setRegistered(true);
-            callback.onResult("Registered device");
+            callback.onRegistered(deviceToken);
         }, callback);
     }
 
-    public void signInWithGoogle(String idToken, Callback callback) {
+    public void signInWithGoogle(String idToken, RegistrationCallback callback) {
         runAsync(() -> {
             JSONObject body = new JSONObject();
             body.put("idToken", idToken);
-            body.put("deviceId", settings.getDeviceId());
+            body.put("deviceId", deviceId);
             body.put("platform", "android");
             body.put("appVersion", BuildConfig.VERSION_NAME);
             body.put("notificationCapability", "background_poll");
@@ -58,16 +60,14 @@ public class AntirotApiClient {
             if (deviceToken.isEmpty()) {
                 throw new IllegalStateException("Google sign-in returned no device credential");
             }
-            settings.setApiToken(deviceToken);
-            settings.setRegistered(true);
-            callback.onResult("Signed in with Google");
+            callback.onRegistered(deviceToken);
         }, callback);
     }
 
     public void acknowledge(String alarmId, String action, int minutes, Callback callback) {
         runAsync(() -> {
             JSONObject body = new JSONObject();
-            body.put("deviceId", settings.getDeviceId());
+            body.put("deviceId", deviceId);
             body.put("action", action);
             body.put("at", IsoDates.now());
             if (minutes > 0) {
@@ -80,7 +80,7 @@ public class AntirotApiClient {
 
     public void fetchPendingAlarms(AlarmCallback callback) {
         runAsync(() -> {
-            String path = "/v1/alarms/pending?deviceId=" + settings.getDeviceId() + "&reconcile=true&limit=200";
+            String path = "/v1/alarms/pending?deviceId=" + deviceId + "&reconcile=true&limit=200";
             String text = request("GET", path, null);
             JSONObject response = new JSONObject(text);
             JSONArray array = response.optJSONArray("alarms");
@@ -106,7 +106,7 @@ public class AntirotApiClient {
     ) {
         runAsync(() -> {
             JSONObject body = new JSONObject();
-            body.put("deviceId", settings.getDeviceId());
+            body.put("deviceId", deviceId);
             JSONArray confirmations = new JSONArray();
             for (AlarmJob alarm : scheduled) {
                 if (alarm.deliveryToken == null || alarm.deliveryToken.isEmpty()) {
@@ -172,18 +172,13 @@ public class AntirotApiClient {
     }
 
     private String request(String method, String path, JSONObject body, int readTimeoutMs) throws Exception {
-        String serverUrl = settings.getServerUrl();
-        if (serverUrl.isEmpty()) {
-            serverUrl = SettingsStore.DEFAULT_SERVER_URL;
-        }
         URL url = new URL(serverUrl.replaceAll("/+$", "") + path);
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
         connection.setRequestMethod(method);
         connection.setConnectTimeout(10_000);
         connection.setReadTimeout(readTimeoutMs);
-        String token = settings.getApiToken();
-        if (!token.isEmpty()) {
-            connection.setRequestProperty("Authorization", "Bearer " + token);
+        if (!apiToken.isEmpty()) {
+            connection.setRequestProperty("Authorization", "Bearer " + apiToken);
         }
         if (body != null) {
             connection.setDoOutput(true);
@@ -212,10 +207,6 @@ public class AntirotApiClient {
         if (file.length() > MAX_AUDIO_UPLOAD_BYTES) {
             throw new IllegalArgumentException("Voice note exceeds the 25 MB upload limit");
         }
-        String serverUrl = settings.getServerUrl();
-        if (serverUrl.isEmpty()) {
-            serverUrl = SettingsStore.DEFAULT_SERVER_URL;
-        }
         String boundary = "Boundary-" + System.currentTimeMillis();
         URL url = new URL(serverUrl.replaceAll("/+$", "") + path);
         HttpURLConnection connection = (HttpURLConnection) url.openConnection();
@@ -224,9 +215,8 @@ public class AntirotApiClient {
         connection.setReadTimeout(60_000);
         connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-        String token = settings.getApiToken();
-        if (!token.isEmpty()) {
-            connection.setRequestProperty("Authorization", "Bearer " + token);
+        if (!apiToken.isEmpty()) {
+            connection.setRequestProperty("Authorization", "Bearer " + apiToken);
         }
 
         try (OutputStream output = connection.getOutputStream();
@@ -274,6 +264,10 @@ public class AntirotApiClient {
 
     public interface Callback {
         void onResult(String message);
+    }
+
+    public interface RegistrationCallback extends Callback {
+        void onRegistered(String deviceToken);
     }
 
     public interface AlarmCallback extends Callback {

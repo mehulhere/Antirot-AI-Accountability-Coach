@@ -26,6 +26,7 @@
 - Upgrade from an older iOS/Android install with a blank saved backend URL and verify registration falls back to `https://api.antirot.org` instead of showing a missing VPS URL error.
 - Trigger an iOS backend registration failure and verify the app shows the HTTP status/body instead of the generic invalid response message.
 - Trigger an iOS backend registration failure and verify `Show full error` reveals the complete stored error detail while the main status remains concise.
+- On iOS and Android, log out during recording, transcription, and a pending chat reply, then sign in as another user and verify no prior messages, drafts, voice clips, playback, or late replies appear and the selected alarm sound persists.
 - In iOS and Android Developer Settings, press `Reset backend session` and verify it clears the token, rotates the device ID, resets registration, and lets a fresh token register again.
 - Press `Reset local login` on iOS and Android and verify it clears stale backend auth, rotates the device ID, and opens `https://antirot.org`.
 - Press `Reset local login` on iOS and Android and verify it clears local auth without opening a website.

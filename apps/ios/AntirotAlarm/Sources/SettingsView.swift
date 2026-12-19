@@ -420,6 +420,7 @@ struct SettingsView: View {
     }
 
     private func resetBackendSession() {
+        coach.endSession()
         settings.resetBackendSession()
         alarmCenter.lastMessage = "Logged out. Sign in again when you're ready."
         alarmCenter.lastErrorDetails = nil
@@ -430,6 +431,7 @@ struct SettingsView: View {
         let now = Date()
         let events = DiagnosticsReporter.reportEvents(from: coach.diagnosticEvents, now: now)
         let snapshots = await loadDiagnosticMemorySnapshots()
+        guard coach.isSessionActive else { return }
         let reportMarkdown = DiagnosticsReporter.buildMarkdown(
             messages: coach.messages,
             events: events,
@@ -475,6 +477,7 @@ struct SettingsView: View {
         var rows: [DiagnosticMemorySnapshot] = []
 
         for key in DiagnosticsReporter.memoryKeys {
+            guard coach.isSessionActive else { break }
             let previous = memorySnapshotCache[key]
             do {
                 let response = try await client.fetchMemory(key: key)

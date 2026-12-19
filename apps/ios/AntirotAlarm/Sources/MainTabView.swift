@@ -16,7 +16,7 @@ enum AppChromeMetrics {
 struct MainTabView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var alarmCenter: AlarmCenter
-    @EnvironmentObject private var coach: CoachViewModel
+    @StateObject private var coach = CoachViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @StateObject private var navigation = AppNavigationModel()
@@ -36,6 +36,12 @@ struct MainTabView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environmentObject(navigation)
+        .environmentObject(coach)
+        .onAppear {
+            coach.reconcileAlarms = { [weak alarmCenter] in
+                await alarmCenter?.reconcileAlarms()
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !navigation.isAppBarHidden {
                 appBar
@@ -156,5 +162,4 @@ private struct SettingsScreen: View {
     MainTabView()
         .environmentObject(SettingsStore())
         .environmentObject(AlarmCenter())
-        .environmentObject(CoachViewModel())
 }
