@@ -77,7 +77,8 @@ Production clients use `/v1` exclusively. Legacy alias compatibility window ends
 
 Before binding the HTTP listener, startup runs ordered, versioned migrations recorded in `schema_migrations`. A transaction-scoped Postgres advisory lock serializes concurrent backend startups so each version is applied and recorded exactly once.
 
-- Fresh databases apply the v1 baseline followed by ordered v2-v5 hardening migrations.
+- Fresh databases apply the v1 baseline followed by ordered v2-v6 hardening migrations.
+- The v6 migration restores missing sign-in, alarm event, report, snapshot, and page view objects on baselined installations and checks the memory chunk constraint in the active schema.
 - Existing installations without a migration ledger are baselined only when the complete required v1 schema exists; partial schemas stop startup with the missing objects listed.
 - Once all versions are recorded, later restarts perform no schema work.
 - The v2 migration idempotently queues one current-version index job for canonical memory that has no matching active index generation.

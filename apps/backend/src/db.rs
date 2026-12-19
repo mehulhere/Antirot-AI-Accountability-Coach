@@ -50,6 +50,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "delivery_backoff",
         sql: include_str!("../sql/005_delivery_backoff.sql"),
     },
+    Migration {
+        version: 6,
+        name: "legacy_schema",
+        sql: include_str!("../sql/006_legacy_schema.sql"),
+    },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,6 +224,7 @@ mod tests {
                 MigrationAction::Apply(3),
                 MigrationAction::Apply(4),
                 MigrationAction::Apply(5),
+                MigrationAction::Apply(6),
             ]
         );
     }
@@ -233,19 +239,20 @@ mod tests {
                 MigrationAction::Apply(3),
                 MigrationAction::Apply(4),
                 MigrationAction::Apply(5),
+                MigrationAction::Apply(6),
             ]
         );
     }
 
     #[test]
     fn migration_plan_is_empty_after_all_versions_apply() {
-        assert!(migration_plan(true, &[1, 2, 3, 4, 5]).is_empty());
+        assert!(migration_plan(true, &[1, 2, 3, 4, 5, 6]).is_empty());
         assert_eq!(
             MIGRATIONS
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
     }
 
@@ -385,7 +392,7 @@ mod tests {
                      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                      UNIQUE (user_id,memory_key,chunk_index,content_hash)
                  );
-                 INSERT INTO users (id,email) VALUES ('legacy-user','legacy@test.invalid');
+                 INSERT INTO users (id,email) VALUES ('legacy-user','admin@antirot.org');
                  INSERT INTO user_memories (user_id,memory_key,content)
                  VALUES ('legacy-user','behavior','legacy canonical memory');",
             )
@@ -413,6 +420,32 @@ mod tests {
         assert!(ledger[1..]
             .iter()
             .all(|row| !row.get::<_, bool>("baselined")));
+        // The production handlers must be usable on a baselined installation too.
+        existing
+            .batch_execute(
+                "SELECT avatar_url FROM users;
+                 SELECT provider_subject FROM auth_identities;
+                 SELECT action FROM alarm_events;
+                 SELECT report_markdown FROM user_reports;
+                 SELECT memory_payload FROM memory_snapshots;",
+            )
+            .await?;
+        existing
+            .query_one("SELECT count FROM page_views WHERE id='homepage'", &[])
+            .await?;
+        let legacy_user = existing
+            .query_one("SELECT id,email FROM users", &[])
+            .await?;
+        assert_eq!(legacy_user.get::<_, String>("id"), "legacy-user");
+        assert_eq!(legacy_user.get::<_, String>("email"), "admin@antirot.org");
+        existing
+            .query_one(
+                "SELECT 1 FROM pg_constraint
+                 WHERE conrelid='memory_chunks'::regclass
+                   AND conname='memory_chunks_user_key_generation_chunk_hash_key'",
+                &[],
+            )
+            .await?;
         assert_eq!(
             existing
                 .query_one(
