@@ -255,7 +255,7 @@ fn apns_config() -> Option<ApnsConfig> {
         .ok()
         .filter(|value| !value.trim().is_empty());
     let topic =
-        env::var("ANTIROT_APNS_TOPIC").unwrap_or_else(|_| "com.mehulhere.Antirot".to_string());
+        env::var("ANTIROT_APNS_TOPIC").unwrap_or_else(|_| "com.mehulhere.antirot".to_string());
     let environment = env::var("ANTIROT_APNS_ENV")
         .unwrap_or_else(|_| "sandbox".to_string())
         .to_ascii_lowercase();

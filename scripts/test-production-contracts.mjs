@@ -113,6 +113,11 @@ for (const handler of ["create_alarm", "record_alarm_action", "restore_memory_sn
     assert.doesNotMatch(body, /process_alarm_wake_outbox_for_device/u, `${handler} must not synchronously wait for APNs after commit`);
 }
 const iosProject = await read("apps/ios/project.yml");
+const appTopic = iosProject.match(/PRODUCT_BUNDLE_IDENTIFIER:\s*(\S+)/u)?.[1];
+assert.ok(appTopic, "expected the iOS application bundle identifier");
+assert.ok(envExample.split(/\r?\n/u).includes(`ANTIROT_APNS_TOPIC=${appTopic}`), "example APNs topic must exactly match the application bundle ID");
+const backendConfig = await read("apps/backend/src/config.rs");
+assert.equal(backendConfig.match(/env::var\("ANTIROT_APNS_TOPIC"\)[^"]*"([^"]+)"/u)?.[1], appTopic, "backend default APNs topic must match case exactly");
 const iosEntitlements = await read("apps/ios/AntirotAlarm/Resources/AntirotAlarm.entitlements");
 assert.match(iosProject, /aps-environment:\s*production/u, "TestFlight project configuration must use production APNs");
 assert.match(iosEntitlements, /<string>production<\/string>/u, "exported iOS entitlement source must use production APNs");
