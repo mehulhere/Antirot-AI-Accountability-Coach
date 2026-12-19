@@ -21,7 +21,7 @@ import type { MicVAD } from "@ricky0123/vad-web";
 
 const BACKEND_URL = process.env.NEXT_PUBLIC_ANTIROT_BACKEND_URL || "https://api.antirot.org";
 const GOOGLE_WEB_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID || "";
-const DEVICE_ID = "frontend-lab-device";
+const DEVICE_ID_STORAGE_KEY = "antirot:deviceId";
 const DEVICE_TOKEN_STORAGE_KEY = "antirot:deviceToken";
 const VAD_SAMPLE_RATE = 16000;
 const VAD_MIN_UPLOAD_SECONDS = 10;
@@ -159,6 +159,7 @@ type LabAction = {
 
 type GoogleAuthBackendResponse = {
     deviceToken: string;
+    deviceId: string;
     userId: string;
 };
 
@@ -476,7 +477,6 @@ export default function AntirotLabPage() {
     });
 
     const googleButtonRef = useRef<HTMLDivElement | null>(null);
-    const googleButtonRenderedRef = useRef(false);
     const chatLogRef = useRef<HTMLDivElement | null>(null);
     const vadRef = useRef<MicVAD | null>(null);
     const vadBufferRef = useRef<Float32Array[]>([]);
@@ -492,7 +492,8 @@ export default function AntirotLabPage() {
 
     const stateName = runtimeStateName(snapshot?.runtimeState?.state);
     const stateSource = snapshot?.runtimeState?.sourceTool ?? "none";
-    const showNamePrompt = browserReady && (stateName === "onboarding" || stateName === "unknown") && !namePromptSent;
+    const showNamePrompt = browserReady && testMode === "ok" && snapshot !== null
+        && (!snapshot.runtimeState || stateName === "onboarding") && !namePromptSent;
 
     const labActions = useMemo<LabAction[]>(
         () => [
@@ -566,7 +567,7 @@ export default function AntirotLabPage() {
     }, []);
 
     useEffect(() => {
-        if (!browserReady || googleButtonRenderedRef.current) {
+        if (!browserReady || !openSections.google) {
             return;
         }
 
@@ -579,7 +580,8 @@ export default function AntirotLabPage() {
         }
 
         function renderGoogleButton() {
-            if (!googleButtonRef.current || !window.google || googleButtonRenderedRef.current) {
+            const container = googleButtonRef.current;
+            if (!container || !window.google || container.hasChildNodes()) {
                 return;
             }
 
@@ -588,7 +590,7 @@ export default function AntirotLabPage() {
                 callback: (response) => void handleGoogleCredential(response),
                 ux_mode: "popup"
             });
-            window.google.accounts.id.renderButton(googleButtonRef.current, {
+            window.google.accounts.id.renderButton(container, {
                 theme: "filled_black",
                 size: "large",
                 type: "standard",
@@ -596,7 +598,6 @@ export default function AntirotLabPage() {
                 text: "signin_with",
                 width: 260
             });
-            googleButtonRenderedRef.current = true;
             setGoogleStatus("Google button ready.");
         }
 
@@ -624,13 +625,13 @@ export default function AntirotLabPage() {
         document.head.appendChild(script);
 
         return () => script.removeEventListener("load", renderGoogleButton);
-    }, [browserReady]);
+    }, [browserReady, openSections.google]);
 
     useEffect(() => {
-        if (connection === "ok") {
+        if (connection === "ok" && testMode === "ok") {
             void loadMemory(memoryKey);
         }
-    }, [connection, memoryKey]);
+    }, [connection, memoryKey, testMode]);
 
     useEffect(() => {
         const chatLog = chatLogRef.current;
@@ -677,10 +678,14 @@ export default function AntirotLabPage() {
                 },
                 ""
             );
+            window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, result.deviceId);
             window.localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, result.deviceToken);
+            setLastError("");
+            setTestMode("ok");
             setGoogleStatus("Backend Google login succeeded.");
-            setGoogleResult(JSON.stringify(result, null, 2));
-            recordEvent("auth.google.success", "Backend Google login succeeded.", normalizeForReport(result));
+            setGoogleResult(`Signed in as ${result.userId}.`);
+            recordEvent("auth.google.success", "Backend Google login succeeded.");
+            await refreshAll();
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             setGoogleStatus("Backend Google login failed.");
@@ -803,7 +808,10 @@ export default function AntirotLabPage() {
             return;
         }
 
-        setTestMode(currentDeviceToken() ? "ok" : "loading");
+        if (!currentDeviceToken()) {
+            return;
+        }
+        setTestMode("ok");
         await refreshAll();
     }
 
@@ -825,8 +833,13 @@ export default function AntirotLabPage() {
 
     async function loadPendingAlarms() {
         try {
+            const deviceId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+            if (!deviceId) {
+                setPendingAlarms([]);
+                return;
+            }
             const alarms = await backendJson<PendingAlarm[]>(
-                `/v1/alarms/pending?device_id=${encodeURIComponent(DEVICE_ID)}`
+                `/v1/alarms/pending?deviceId=${encodeURIComponent(deviceId)}`
             );
             setPendingAlarms(alarms);
         } catch (error) {
@@ -926,10 +939,14 @@ export default function AntirotLabPage() {
     async function acknowledgeAlarm(alarmId: string, action: "ack" | "dismiss" | "snooze" | "clear") {
         recordEvent("button.alarmAction", `Alarm ${action} pressed for ${alarmId}.`);
         try {
+            const deviceId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+            if (!deviceId) {
+                throw new Error("Sign in with Google to load the browser's alarm device ID.");
+            }
             await backendJson(`/v1/alarms/${encodeURIComponent(alarmId)}/${action}`, {
                 method: "POST",
                 body: JSON.stringify({
-                    deviceId: DEVICE_ID,
+                    deviceId,
                     action,
                     at: new Date().toISOString()
                 })
@@ -1225,7 +1242,7 @@ export default function AntirotLabPage() {
             `Window: ${windowStart} -> ${reportCreated}`,
             `Backend: ${BACKEND_URL}`,
             "User ID: authenticated device account",
-            `Device ID: ${DEVICE_ID}`,
+            `Device ID: ${window.localStorage.getItem(DEVICE_ID_STORAGE_KEY) ?? "unavailable"}`,
             `Observed memory files: ${observedMemoryKeys}`,
             "",
             "## Current Runtime State",
@@ -1289,7 +1306,7 @@ export default function AntirotLabPage() {
             const saved = await backendJson<CreateReportResponse>("/v1/reports", {
                 method: "POST",
                 body: JSON.stringify({
-                    deviceId: DEVICE_ID,
+                    deviceId: window.localStorage.getItem(DEVICE_ID_STORAGE_KEY),
                     title: "Frontend lab flow report",
                     windowStart,
                     windowEnd: startedAt.toISOString(),
@@ -1360,6 +1377,13 @@ export default function AntirotLabPage() {
                             {stateName}
                         </span>
                         <div className="chat-header-actions">
+                            {browserReady && testMode !== "ok" ? (
+                                <a className="ghost-btn" href="#google-login" onClick={() => {
+                                    setOpenSections((current) => ({ ...current, google: true }));
+                                }}>
+                                    Sign in
+                                </a>
+                            ) : null}
                             <button
                                 className="icon-btn"
                                 type="button"
@@ -1633,7 +1657,7 @@ export default function AntirotLabPage() {
                     </div>
 
                     {/* Google */}
-                    <div className="panel-section">
+                    <div className="panel-section" id="google-login">
                         <div className="panel-section-header" onClick={() => toggleSection("google")}>
                             <h3>Google Login Test</h3>
                             <ChevronRight size={12} className={`toggle-icon${openSections.google ? " open" : ""}`} />
