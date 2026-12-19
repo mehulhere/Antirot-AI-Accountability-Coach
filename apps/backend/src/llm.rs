@@ -1108,6 +1108,9 @@ async fn process_alarm_wake_outbox_scoped(
     user_id: Option<&str>,
     device_id: Option<&str>,
 ) -> AppResult<bool> {
+    // A deferred wake is no longer due. Let the bounded background scan pick
+    // another device, but spare a synchronous chat request more APNs waits.
+    let continue_after_deferral = user_id.is_none() && device_id.is_none();
     let lease_token = Uuid::new_v4().to_string();
     let row = client
         .query_opt(
@@ -1160,7 +1163,7 @@ async fn process_alarm_wake_outbox_scoped(
                     &[&outbox_id, &lease_token],
                 )
                 .await?;
-            return Ok(false);
+            return Ok(continue_after_deferral);
         }
     };
     match result {
@@ -1188,7 +1191,7 @@ async fn process_alarm_wake_outbox_scoped(
                     &[&outbox_id, &lease_token, &err.to_string()],
                 )
                 .await?;
-            return Ok(false);
+            return Ok(continue_after_deferral);
         }
     }
     Ok(true)
@@ -2927,6 +2930,28 @@ async fn execute_memory_search(
     }
 }
 
+fn active_sleep_target(ledger: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    // The sleep file is editable. Only the latest unfinished sleep entry can
+    // supply a target, and its fields must be in the order we actually write.
+    let entry = ledger
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("- wake_log:") || line.starts_with("- sleep_start:"))?;
+    let (hours, started_at) = entry
+        .strip_prefix("- sleep_start: estimated ")?
+        .split_once(" hours at ")?;
+    let hours = hours.trim().parse::<f64>().ok()?;
+    if !(0.5..=24.0).contains(&hours) {
+        return None;
+    }
+    let start = DateTime::parse_from_rfc3339(started_at.trim())
+        .ok()?
+        .with_timezone(&Utc);
+    let target = start.checked_add_signed(chrono::Duration::seconds((hours * 3600.0) as i64))?;
+    (start <= now && target > now).then_some(target)
+}
+
 async fn execute_decoded_tool<C>(
     client: &C,
     config: &Config,
@@ -3362,43 +3387,21 @@ where
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
 
-            let mut target_wake_time = Utc::now() + chrono::Duration::hours(8);
-            let mut parsed_from_ledger = false;
-
-            for line in sleep_text.lines().rev() {
-                if line.contains("sleep_start:") {
-                    if let Some(est_idx) = line.find("estimated ") {
-                        if let Some(hrs_idx) = line.find(" hours") {
-                            let hrs_str = line[est_idx + 10..hrs_idx].trim();
-                            if let Ok(hrs) = hrs_str.parse::<f64>() {
-                                if let Some(at_idx) = line.find(" at ") {
-                                    let time_str = line[at_idx + 4..].trim();
-                                    if let Ok(dt) = DateTime::parse_from_rfc3339(time_str) {
-                                        target_wake_time = dt.with_timezone(&Utc)
-                                            + chrono::Duration::seconds((hrs * 3600.0) as i64);
-                                        parsed_from_ledger = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+            let now = Utc::now();
+            let (target_wake_time, source) = if let Some(wake_time) = input.wake_time.as_deref() {
+                match DateTime::parse_from_rfc3339(wake_time) {
+                    Ok(time) if time > now => (time.with_timezone(&Utc), "explicit wake time"),
+                    _ => {
+                        return ToolOutcome::failure("wake_time must be in the future".to_string())
                     }
                 }
-            }
-
-            if let Some(w_time_str) = input.wake_time.as_deref() {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(w_time_str) {
-                    target_wake_time = dt.with_timezone(&Utc);
-                    parsed_from_ledger = true;
-                }
-            }
-
-            let source = if parsed_from_ledger {
-                "computed from sleep ledger"
+            } else if let Some(target) = active_sleep_target(&sleep_text, now) {
+                (target, "computed from sleep ledger")
             } else {
-                "default 8-hour fallback"
+                warn!("🔴 FALLBACK: wake target defaulted - Reason: no active sleep ledger entry - Impact: wake alarms start in eight hours");
+                (now + chrono::Duration::hours(8), "default 8-hour fallback")
             };
-            let wake_in_minutes = (target_wake_time - Utc::now()).num_minutes().max(1);
+            let wake_in_minutes = ((target_wake_time - now).num_milliseconds() + 59_999) / 60_000;
             let state_result = match apply_runtime_event(
                 client,
                 user_id,
@@ -3812,6 +3815,26 @@ fn get_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_target_only_uses_an_active_well_formed_sleep_entry() {
+        let now = "2026-07-05T02:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let start = "- sleep_start: estimated 7.5 hours at 2026-07-05T01:00:00Z";
+        assert_eq!(
+            active_sleep_target(start, now),
+            Some(now + chrono::Duration::minutes(390))
+        );
+        for last in [
+            "- wake_log: sleep quality 4/5 at 2026-07-05T01:30:00Z",
+            "- sleep_start: hours before estimated 8",
+            "- sleep_start: estimated 1e300 hours at 2026-07-05T01:00:00Z",
+            "- sleep_start: estimated NaN hours at 2026-07-05T01:00:00Z",
+            "- sleep_start: estimated 8 hours at 2026-07-04T01:00:00Z",
+            "- sleep_start: estimated 8 hours at 2026-07-06T01:00:00Z",
+        ] {
+            assert_eq!(active_sleep_target(&format!("{start}\n{last}"), now), None);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires disposable PostgreSQL in DATABASE_URL and test admin/device tokens"]

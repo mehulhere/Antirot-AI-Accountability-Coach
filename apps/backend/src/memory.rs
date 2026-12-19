@@ -549,7 +549,7 @@ pub async fn restore_memory_snapshot(
         .await?;
     for (key, content) in &payload {
         save_memory_canonical(&transaction, user_id, key, content).await?;
-        if let Some(date) = restored_summary_date(key) {
+        if let Some(date) = restored_summary_date(key, content) {
             transaction
                 .execute(
                     restore_distillation_marker_query(),
@@ -594,9 +594,18 @@ pub async fn restore_memory_snapshot(
     })
 }
 
-fn restored_summary_date(key: &str) -> Option<NaiveDate> {
+fn restored_summary_date(key: &str, content: &str) -> Option<NaiveDate> {
+    // Prompt construction creates empty records for dates without a summary.
+    if content.trim().is_empty() || content.trim() == DEFAULT_DAILY_SUMMARY.trim() {
+        return None;
+    }
     let suffix = key.strip_prefix("work_summary_")?;
     NaiveDate::parse_from_str(suffix, "%Y_%m_%d").ok()
+}
+
+fn snapshot_memory_key(key: &str) -> bool {
+    // Weekly ledgers are written by log_override and have no public memory route.
+    allowed_memory_key(key) || key.starts_with("override_")
 }
 
 async fn collect_memory_payload(
@@ -627,7 +636,7 @@ async fn collect_memory_payload(
         .await?;
     for row in rows {
         let key: String = row.get("memory_key");
-        if !allowed_memory_key(&key) {
+        if !snapshot_memory_key(&key) {
             continue;
         }
         payload.insert(key, row.get("content"));
@@ -755,7 +764,7 @@ where
     let payload = serde_json::from_str::<BTreeMap<String, String>>(&payload_text)?;
     Ok(payload
         .into_iter()
-        .filter(|(key, _)| allowed_memory_key(key))
+        .filter(|(key, _)| snapshot_memory_key(key))
         .collect())
 }
 
@@ -1035,6 +1044,10 @@ pub async fn search_memory(
 
     let mut hits = Vec::new();
     for row in rows {
+        let memory_key: String = row.get("memory_key");
+        if !is_searchable_key(&memory_key) {
+            continue;
+        }
         let content: String = row.get("content");
         let embedding_text: Option<String> = row.get("embedding");
         let semantic_score = match (&query_embedding.values, embedding_text) {
@@ -1054,7 +1067,7 @@ pub async fn search_memory(
             continue;
         }
         hits.push(MemorySearchHit {
-            memory_key: row.get("memory_key"),
+            memory_key,
             score,
             content,
             embedding_provider: row.get("embedding_provider"),
@@ -1556,7 +1569,7 @@ async fn index_memory_key(
     } = build;
     let generation = Uuid::new_v4().to_string();
     let allow_embeddings = user_allows_server_embeddings(client, user_id).await?;
-    if !content.trim().is_empty() {
+    if is_searchable_key(key) && !content.trim().is_empty() {
         let chunks = chunk_memory(content);
         for (index, chunk) in chunks.iter().enumerate() {
             let renewed = client

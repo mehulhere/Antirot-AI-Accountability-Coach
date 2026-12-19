@@ -1159,6 +1159,8 @@ async fn record_alarm_action(
     let alarm_row = transaction
         .query_opt(
             "SELECT series_id, generation, kind, severity, title, message,
+                    status IN ('pending', 'leased', 'scheduled')
+                        AND (expires_at IS NULL OR expires_at > now()) AS can_snooze,
                 hidden_buffer_applied, requires_acknowledgement
              FROM alarms WHERE id = $1 AND device_id = $2 FOR UPDATE",
             &[&alarm_id, &request.device_id],
@@ -1217,6 +1219,11 @@ async fn record_alarm_action(
                 replacement_alarm = Some(alarm_from_row(&replacement_row));
                 "pending".to_string()
             } else {
+                // A retry of the original action is handled above. A delayed notification
+                // from a cleared generation must never create a new alarm family.
+                if !alarm_row.get::<_, bool>("can_snooze") {
+                    return Err(AppError::Conflict("alarm is no longer active".to_string()));
+                }
                 transaction
                     .execute(
                         "INSERT INTO alarm_events (alarm_id, device_id, action, minutes, occurred_at)
@@ -2870,6 +2877,15 @@ async fn test_alarm_wake_seed(
         )
         .await?;
     }
+    // Put the worker probes ahead of unrelated wake rows left by earlier
+    // integration runs, which can each enqueue hundreds of cancellation probes.
+    transaction
+        .execute(
+            "UPDATE alarm_wake_outbox SET next_attempt_at=now() - interval '1 day'
+             WHERE device_id=$1 AND id LIKE 'wake:test-worker-series-%'",
+            &[&request.device_id],
+        )
+        .await?;
     transaction
         .execute(
             "UPDATE alarm_wake_outbox

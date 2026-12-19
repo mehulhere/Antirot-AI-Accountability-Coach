@@ -111,15 +111,23 @@ async function main() {
         assert.ok(backgroundState.memoryIndexCompletedCount >= 2, "background worker did not complete canonical direct-write jobs");
         pass("MEM-DB-05 background worker drains direct-write jobs without a chat turn");
 
-        const wakeWorkerFixture = await resetFixture(backend.baseUrl, "autonomous-wake", { runtimeState: "idle" });
-        const seededWakeState = await api(backend.baseUrl, "/v1/test/alarm-wake/seed", {
+        await putMemory(backend.baseUrl, fixture.deviceToken, "behavior", "focused ".repeat(600));
+        const profileSearch = await runTool(backend.baseUrl, fixture.userId, "memory_search", {
+            query: "Kiritimati"
+        });
+        assert.equal(profileSearch.ok, true);
+        assert.doesNotMatch(profileSearch.result, /user_profile|Kiritimati/u);
+        pass("Indexed profile fields stay outside historical memory search");
+
+        const seedWake = ({ userId, deviceId }) => api(backend.baseUrl, "/v1/test/alarm-wake/seed", {
             method: "POST",
             headers: authHeaders(),
-            body: JSON.stringify({
-                userId: wakeWorkerFixture.userId,
-                deviceId: wakeWorkerFixture.deviceId
-            })
+            body: JSON.stringify({ userId, deviceId })
         });
+        // Deferred pushes for other devices must not stop the bounded worker scan.
+        await seedWake(await resetFixture(backend.baseUrl, "earlier-wake", { runtimeState: "idle" }));
+        const wakeWorkerFixture = await resetFixture(backend.baseUrl, "autonomous-wake", { runtimeState: "idle" });
+        const seededWakeState = await seedWake(wakeWorkerFixture);
         assert.equal(seededWakeState.alarmWakePendingCount, 1);
         assert.equal(seededWakeState.alarmWakeInProgressCount, 1);
         let autonomousWakeState = seededWakeState;
@@ -163,6 +171,7 @@ async function main() {
         assert.match(adjacentDurable.content, /## 2026-07-11/u);
         pass("MEM-DB-06 concurrent adjacent-date distillations preserve both durable appends");
 
+        await putMemory(backend.baseUrl, distillFixture.deviceToken, "work_summary_2026_07_12", "");
         const markerSnapshot = await api(backend.baseUrl, "/v1/memory/snapshots", {
             method: "POST",
             headers: authHeaders(distillFixture.deviceToken),
@@ -194,6 +203,11 @@ async function main() {
         pass("MEM-DB-07 snapshot restore retains restored summary markers and permits missing-day regeneration");
 
         const restoreFixture = await resetFixture(backend.baseUrl, "memory-restore", { runtimeState: "idle" });
+        const override = await runTool(backend.baseUrl, restoreFixture.userId, "log_override", {
+            override_what: "Move the review to tomorrow",
+            reasoning: "Waiting on feedback"
+        });
+        assert.equal(override.ok, true, override.result);
         await putMemory(
             backend.baseUrl,
             restoreFixture.deviceToken,
@@ -239,6 +253,9 @@ async function main() {
             }
         );
         assert.equal(restored.restoredRuntimeState, true);
+        const overrideKey = createdSnapshot.snapshot.memoryKeys.find((key) => /^override_\d{4}_W\d{2}$/u.test(key));
+        assert.ok(overrideKey, "snapshot must include weekly override history");
+        assert.ok(restored.restoredMemoryKeys.includes(overrideKey), "restore must retain weekly override history");
         const restoredBehavior = await getMemory(backend.baseUrl, restoreFixture.deviceToken, "behavior");
         assert.match(restoredBehavior.content, /Snapshot version/u);
         assert.doesNotMatch(restoredBehavior.content, /Post-snapshot version/u);
@@ -433,6 +450,21 @@ async function main() {
         assert.equal(acknowledgedSeries.localAlarmIds.length, 0, "acknowledged local alarm is already handled and unscheduled siblings need no local cancellation");
         pass("ALARM-DB-05 acknowledgement cancels every sibling in the exact generation");
 
+        for (const staleAlarm of acknowledgementGeneration.alarms.slice(0, 2)) {
+            await assert.rejects(api(backend.baseUrl, `/v1/alarms/${encodeURIComponent(staleAlarm.id)}/snooze`, {
+                method: "POST",
+                headers: authHeaders(acknowledgementFixture.deviceToken),
+                body: JSON.stringify({
+                    deviceId: acknowledgementFixture.deviceId,
+                    action: "snooze",
+                    at: new Date().toISOString(),
+                    minutes: 9
+                })
+            }), /HTTP 409/u);
+        }
+        assertNoAlarms(await snapshot(backend.baseUrl, acknowledgementFixture.userId, acknowledgementFixture.deviceId));
+        pass("Stale snoozes cannot resurrect acknowledged or cancelled alarms");
+
         const backlogFixture = await resetFixture(backend.baseUrl, "cancellation-backlog", { runtimeState: "idle" });
         const backlogFireAt = new Date(Date.now() + 60_000).toISOString();
         for (let index = 0; index < 201; index += 1) {
@@ -554,6 +586,14 @@ async function main() {
 
         result = await runTool(backend.baseUrl, fixture.userId, "wake_up_alarm", {});
         assert.equal(result.ok, true, result.result);
+        assert.equal(JSON.parse(result.snapshot.runtimeState.metadata).wake_in_minutes, 480, "completed sleep must not supply a new wake target");
+        result = await runTool(backend.baseUrl, fixture.userId, "wake_up_alarm", { wake_time: "2000-01-01T00:00:00Z" });
+        assert.equal(result.ok, false);
+        assert.match(result.result, /must be in the future/u);
+        await putMemory(backend.baseUrl, fixture.deviceToken, "sleep", "# Sleep\n- sleep_start: hours before estimated 8\n");
+        result = await runTool(backend.baseUrl, fixture.userId, "wake_up_alarm", {});
+        assert.equal(result.ok, true, result.result);
+        assert.equal(JSON.parse(result.snapshot.runtimeState.metadata).wake_in_minutes, 480);
         assertState(result.snapshot, "sleeping");
         assertAlarmFamily(result.snapshot, "wake_alarm");
         pass("UF-10 wake_up_alarm enters sleeping");
