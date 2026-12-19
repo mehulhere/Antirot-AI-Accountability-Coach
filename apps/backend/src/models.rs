@@ -451,6 +451,7 @@ pub struct RuntimeStateResponsePayload {
 pub struct RuntimeStateResponse {
     pub ok: bool,
     pub runtime_state: Option<RuntimeStateResponsePayload>,
+    pub today_work_log_key: String,
 }
 
 #[derive(Debug, Serialize)]

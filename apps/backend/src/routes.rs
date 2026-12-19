@@ -64,7 +64,6 @@ const MAX_CHAT_REQUEST_ID_CHARS: usize = 200;
 const MAX_AUDIO_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 const MULTIPART_OVERHEAD_BYTES: usize = 1024 * 1024;
 const MAX_ALARM_RECONCILE_ITEMS: usize = 200;
-const MAX_ALARM_CANCELLATION_TOMBSTONES: i64 = 500;
 static LEGACY_ALIAS_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Deserialize)]
@@ -1036,12 +1035,15 @@ async fn pending_alarms(
         .await?;
     let cancellations = transaction
         .query(
-            "SELECT series_id, scheduled_local_id AS local_alarm_id FROM alarms
+            "SELECT series_id,
+                    array_agg(scheduled_local_id) FILTER (WHERE scheduled_local_id IS NOT NULL) AS local_alarm_ids
+             FROM alarms
              WHERE device_id = $1 AND status = 'cancelled'
                AND cancellation_confirmed_at IS NULL
-             ORDER BY updated_at ASC
+             GROUP BY series_id
+             ORDER BY MIN(updated_at), series_id
              LIMIT $2",
-            &[&query.device_id, &MAX_ALARM_CANCELLATION_TOMBSTONES],
+            &[&query.device_id, &(MAX_ALARM_RECONCILE_ITEMS as i64)],
         )
         .await?;
     transaction.commit().await?;
@@ -1051,35 +1053,26 @@ async fn pending_alarms(
         count = rows.len(),
         "leased pending alarms"
     );
-    let mut cancellation_groups = std::collections::BTreeMap::<String, Vec<String>>::new();
-    for row in &cancellations {
-        cancellation_groups.entry(row.get("series_id")).or_default();
-        if let Some(local_alarm_id) = row.get::<_, Option<String>>("local_alarm_id") {
-            cancellation_groups
-                .get_mut(&row.get::<_, String>("series_id"))
-                .expect("cancellation group was inserted")
-                .push(local_alarm_id);
-        }
-    }
+    let cancellations: Vec<_> = cancellations
+        .into_iter()
+        .map(|row| AlarmCancellationTombstone {
+            series_id: row.get("series_id"),
+            local_alarm_ids: row
+                .get::<_, Option<Vec<String>>>("local_alarm_ids")
+                .unwrap_or_default(),
+        })
+        .collect();
     let response = PendingAlarmsResponse {
         alarms: rows.iter().map(alarm_from_row).collect(),
         cancelled_series_ids: cancellations
             .iter()
-            .map(|row| row.get("series_id"))
-            .collect::<std::collections::HashSet<String>>()
-            .into_iter()
+            .map(|tombstone| tombstone.series_id.clone())
             .collect(),
         cancelled_alarm_ids: cancellations
             .iter()
-            .filter_map(|row| row.get::<_, Option<String>>("local_alarm_id"))
+            .flat_map(|tombstone| tombstone.local_alarm_ids.iter().cloned())
             .collect(),
-        cancellations: cancellation_groups
-            .into_iter()
-            .map(|(series_id, local_alarm_ids)| AlarmCancellationTombstone {
-                series_id,
-                local_alarm_ids,
-            })
-            .collect(),
+        cancellations,
     };
     if query.reconcile.unwrap_or(false) {
         Ok(Json(serde_json::to_value(response).map_err(|error| {
@@ -1501,7 +1494,7 @@ async fn verify_google_id_token(
         .send()
         .await
         .map_err(|error| {
-            warn!(error = %error, "🔴 FALLBACK: Google token verification failed - Reason: OAuth verification request could not complete - Impact: sign-in can be retried");
+            warn!(error = %error.without_url(), "🔴 FALLBACK: Google token verification failed - Reason: OAuth verification request could not complete - Impact: sign-in can be retried");
             AppError::Upstream("Google token verification failed".to_string())
         })?;
 
@@ -1956,6 +1949,9 @@ async fn get_runtime_state(
     Ok(Json(RuntimeStateResponse {
         ok: true,
         runtime_state: runtime_state_response_payload(&client, &user_id).await?,
+        today_work_log_key: user_day_for(&**client, &user_id, Utc::now())
+            .await?
+            .work_log_key(),
     }))
 }
 
@@ -2153,6 +2149,11 @@ async fn transcribe_speech(
     {
         return Err(AppError::TooManyRequests);
     }
+    let _speech_permit = state
+        .speech_concurrency
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
     reserve_daily_provider_usage(
         &state.pool,
         &user_id,
@@ -2161,11 +2162,6 @@ async fn transcribe_speech(
         state.config.speech_daily_stt_bytes,
     )
     .await?;
-    let _speech_permit = state
-        .speech_concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::TooManyRequests)?;
     info!(
         file_name,
         content_type,
@@ -2212,20 +2208,6 @@ async fn synthesize_speech(
     {
         return Err(AppError::TooManyRequests);
     }
-    reserve_daily_provider_usage(
-        &state.pool,
-        &user_id,
-        "speech_tts_chars",
-        req.text.chars().count() as i64,
-        state.config.speech_daily_tts_chars,
-    )
-    .await?;
-    let _speech_permit = state
-        .speech_concurrency
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| AppError::TooManyRequests)?;
-
     let api_key = state
         .config
         .speech
@@ -2242,6 +2224,19 @@ async fn synthesize_speech(
                 "INWORLD_TTS_VOICE_ID is required for speech synthesis".to_string(),
             )
         })?;
+    let _speech_permit = state
+        .speech_concurrency
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::TooManyRequests)?;
+    reserve_daily_provider_usage(
+        &state.pool,
+        &user_id,
+        "speech_tts_chars",
+        req.text.chars().count() as i64,
+        state.config.speech_daily_tts_chars,
+    )
+    .await?;
     let url = format!(
         "{}/tts/v1/voice:stream",
         state.config.speech.inworld_base_url.trim_end_matches('/')
@@ -2320,7 +2315,7 @@ async fn ensure_paid_provider_entitlement(
     let active = client
         .query_opt(
             "SELECT subscription_status='active'
-                    OR subscription_active_until > now() AS active
+                    OR COALESCE(subscription_active_until > now(), false) AS active
              FROM users WHERE id=$1",
             &[&user_id],
         )
@@ -2343,7 +2338,7 @@ async fn reserve_daily_provider_usage(
     let reserved = client
         .query_opt(
             "INSERT INTO provider_usage_daily (user_id,usage_date,usage_kind,units)
-             VALUES ($1,CURRENT_DATE,$2,$3)
+             SELECT $1,CURRENT_DATE,$2,$3::BIGINT WHERE $3::BIGINT <= $4
              ON CONFLICT (user_id,usage_date,usage_kind) DO UPDATE
              SET units=provider_usage_daily.units + EXCLUDED.units, updated_at=now()
              WHERE provider_usage_daily.units + EXCLUDED.units <= $4
@@ -3257,6 +3252,38 @@ async fn cancel_alarms_by_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires ANTIROT_MIGRATION_TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+    async fn speech_quota_bounds_the_first_reservation() -> anyhow::Result<()> {
+        let database_url = std::env::var("ANTIROT_MIGRATION_TEST_DATABASE_URL")?;
+        let pool = crate::db::create_pool(&database_url).await?;
+        crate::db::migrate(&pool).await?;
+        let user_id = Uuid::new_v4().to_string();
+        let email = format!("{user_id}@test.invalid");
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO users (id, email) VALUES ($1, $2)",
+                &[&user_id, &email],
+            )
+            .await?;
+
+        assert!(matches!(
+            reserve_daily_provider_usage(&pool, &user_id, "speech_tts_chars", 11, 10).await,
+            Err(AppError::TooManyRequests)
+        ));
+        reserve_daily_provider_usage(&pool, &user_id, "speech_tts_chars", 10, 10).await?;
+        assert!(matches!(
+            reserve_daily_provider_usage(&pool, &user_id, "speech_tts_chars", 1, 10).await,
+            Err(AppError::TooManyRequests)
+        ));
+
+        client
+            .execute("DELETE FROM users WHERE id = $1", &[&user_id])
+            .await?;
+        Ok(())
+    }
 
     #[test]
     fn onboarding_profile_requires_name_and_valid_iana_timezone() {

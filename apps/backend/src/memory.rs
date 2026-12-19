@@ -113,11 +113,15 @@ fn canonical_memory_commit_query() -> &'static str {
        INSERT INTO user_memories (user_id, memory_key, content, content_version, updated_at)
        VALUES ($1, $2, $3, $4, now())
        ON CONFLICT (user_id, memory_key) DO UPDATE SET content = EXCLUDED.content,
-         content_version = EXCLUDED.content_version, updated_at = now()
-       RETURNING user_id, memory_key, content_version)
-     INSERT INTO memory_index_jobs (id, user_id, memory_key, content_version)
-     SELECT $5, user_id, memory_key, content_version FROM canonical
-     ON CONFLICT (user_id, memory_key, content_version) DO NOTHING"
+         content_version = CASE WHEN user_memories.content = EXCLUDED.content
+           THEN user_memories.content_version ELSE EXCLUDED.content_version END,
+         updated_at = now()
+       RETURNING user_id, memory_key, content_version),
+     enqueued AS (
+       INSERT INTO memory_index_jobs (id, user_id, memory_key, content_version)
+       SELECT $5 || content_version, user_id, memory_key, content_version FROM canonical
+       ON CONFLICT (user_id, memory_key, content_version) DO NOTHING)
+     SELECT content_version FROM canonical"
 }
 
 fn insert_memory_chunk_generation_query() -> &'static str {
@@ -329,15 +333,15 @@ where
             "total memory must be at most {MAX_USER_MEMORY_CHARS} characters"
         )));
     }
-    let version = content_hash(content);
-    let job_id = format!("memory-index:{user_id}:{key}:{version}");
-    client
-        .execute(
+    let new_version = Uuid::new_v4().to_string();
+    let job_prefix = format!("memory-index:{user_id}:{key}:");
+    let row = client
+        .query_one(
             canonical_memory_commit_query(),
-            &[&user_id, &key, &content, &version, &job_id],
+            &[&user_id, &key, &content, &new_version, &job_prefix],
         )
         .await?;
-    Ok(version)
+    Ok(row.get("content_version"))
 }
 
 pub async fn process_memory_index_jobs(
@@ -1214,9 +1218,9 @@ pub(crate) async fn run_memory_db_invariant_probe(
 ) -> AppResult<Value> {
     let rollback_key = format!("override_probe_{}", Uuid::new_v4());
     let rollback_content = "canonical rollback probe";
-    let rollback_version = content_hash(rollback_content);
     let transaction = client.transaction().await?;
-    save_memory_canonical(&transaction, user_id, &rollback_key, rollback_content).await?;
+    let rollback_version =
+        save_memory_canonical(&transaction, user_id, &rollback_key, rollback_content).await?;
     transaction.rollback().await?;
     let canonical_after_rollback: i64 = client
         .query_one(
@@ -1234,6 +1238,27 @@ pub(crate) async fn run_memory_db_invariant_probe(
         .get("count");
 
     let transaction = client.transaction().await?;
+    let reversion_key = format!("override_reversion_probe_{}", Uuid::new_v4());
+    let first_version =
+        save_memory_canonical(&transaction, user_id, &reversion_key, "first").await?;
+    let repeated_version =
+        save_memory_canonical(&transaction, user_id, &reversion_key, "first").await?;
+    transaction
+        .execute(
+            "UPDATE memory_index_jobs SET status='completed' WHERE user_id=$1 AND memory_key=$2",
+            &[&user_id, &reversion_key],
+        )
+        .await?;
+    save_memory_canonical(&transaction, user_id, &reversion_key, "second").await?;
+    let restored_version =
+        save_memory_canonical(&transaction, user_id, &reversion_key, "first").await?;
+    let restored_job = transaction
+        .query_one(
+            "SELECT status FROM memory_index_jobs
+             WHERE user_id=$1 AND memory_key=$2 AND content_version=$3",
+            &[&user_id, &reversion_key, &restored_version],
+        )
+        .await?;
     let key = format!("override_generation_probe_{}", Uuid::new_v4());
     let generation_v1 = Uuid::new_v4().to_string();
     let generation_v2 = Uuid::new_v4().to_string();
@@ -1301,6 +1326,8 @@ pub(crate) async fn run_memory_db_invariant_probe(
     Ok(json!({
         "canonicalAfterRollback": canonical_after_rollback,
         "jobsAfterRollback": jobs_after_rollback,
+        "unchangedWriteKeptVersion": repeated_version == first_version,
+        "revertedContentRequeued": restored_version != first_version && restored_job.get::<_, String>("status") == "pending",
         "generationsBeforeActivation": generations_before,
         "generationsAfterStaleActivation": generations_after,
         "staleActivated": stale_activated,
@@ -1316,14 +1343,12 @@ pub(crate) async fn run_memory_activation_race_probe(
     let key = format!("override_activation_race_{}", Uuid::new_v4());
     let content_v1 = "race content v1";
     let content_v2 = "race content v2";
-    let version_v1 = content_hash(content_v1);
-    let version_v2 = content_hash(content_v2);
-    let job_v1 = format!("memory-index:{user_id}:{key}:{version_v1}");
     let lease_v1 = Uuid::new_v4().to_string();
     let generation_v1 = Uuid::new_v4().to_string();
 
     let mut activation_client = pool.get().await?;
-    save_memory_canonical(&**activation_client, user_id, &key, content_v1).await?;
+    let version_v1 = save_memory_canonical(&**activation_client, user_id, &key, content_v1).await?;
+    let job_v1 = format!("memory-index:{user_id}:{key}:{version_v1}");
     activation_client
         .execute(
             "UPDATE memory_index_jobs SET status='in_progress',lease_token=$2,
@@ -1377,7 +1402,7 @@ pub(crate) async fn run_memory_activation_race_probe(
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let canonical_update_blocked = !update.is_finished();
     activation.commit().await?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), update)
+    let version_v2 = tokio::time::timeout(std::time::Duration::from_secs(5), update)
         .await
         .map_err(|_| {
             crate::error::AppError::BadRequest(

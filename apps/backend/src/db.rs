@@ -290,7 +290,17 @@ mod tests {
                 &[],
             )
             .await?;
-        assert_eq!(fresh_rows.len(), 2);
+        let expected_versions = MIGRATIONS
+            .iter()
+            .map(|migration| migration.version)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            fresh_rows
+                .iter()
+                .map(|row| row.get::<_, i64>("version"))
+                .collect::<Vec<_>>(),
+            expected_versions,
+        );
         assert!(!fresh_rows.iter().any(|row| row.get::<_, bool>("baselined")));
         let applied_at = fresh_rows
             .iter()
@@ -326,6 +336,13 @@ mod tests {
                      push_provider TEXT, push_token TEXT,
                      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                      updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                 );
+                 CREATE TABLE pairing_sessions (
+                     id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, code_hash TEXT NOT NULL UNIQUE,
+                     expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ,
+                     claimed_device_id TEXT, claimed_user_id TEXT, device_name TEXT,
+                     attempt_count INTEGER NOT NULL DEFAULT 0,
+                     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
                  );
                  CREATE TABLE alarms (
                      id TEXT PRIMARY KEY, device_id TEXT NOT NULL REFERENCES devices(device_id),
@@ -385,9 +402,17 @@ mod tests {
                 &[],
             )
             .await?;
-        assert_eq!(ledger.len(), 2);
+        assert_eq!(
+            ledger
+                .iter()
+                .map(|row| row.get::<_, i64>("version"))
+                .collect::<Vec<_>>(),
+            expected_versions,
+        );
         assert!(ledger[0].get::<_, bool>("baselined"));
-        assert!(!ledger[1].get::<_, bool>("baselined"));
+        assert!(ledger[1..]
+            .iter()
+            .all(|row| !row.get::<_, bool>("baselined")));
         assert_eq!(
             existing
                 .query_one(

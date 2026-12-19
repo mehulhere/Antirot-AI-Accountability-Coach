@@ -29,6 +29,19 @@ async function main() {
         assertNoAlarms(state);
         pass("UF-01 onboarding is quiet");
 
+        const inactiveFixture = await resetFixture(backend.baseUrl, "speech-inactive");
+        await api(backend.baseUrl, "/v1/subscription", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ userId: inactiveFixture.userId, tier: "byok", status: "inactive" })
+        });
+        await assert.rejects(api(backend.baseUrl, "/v1/speech/synthesize", {
+            method: "POST",
+            headers: authHeaders(inactiveFixture.deviceToken),
+            body: JSON.stringify({ text: "Inactive accounts must receive a speech entitlement response." })
+        }), /HTTP 401/u);
+        pass("Inactive speech accounts without an expiry receive HTTP 401");
+
         const onboardingProfile = await api(backend.baseUrl, "/v1/profile/onboarding", {
             method: "POST",
             headers: authHeaders(fixture.deviceToken),
@@ -41,6 +54,16 @@ async function main() {
         assert.match(onboardingMemory.content, /Name: Local Day Test/u);
         assert.match(onboardingMemory.content, /Timezone: Pacific\/Kiritimati/u);
         pass("MEM-DB-01 typed onboarding persists name and IANA timezone canonically");
+
+        const localDayState = await api(backend.baseUrl, "/v1/state", { headers: authHeaders(fixture.deviceToken) });
+        const kiritimatiDay = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Pacific/Kiritimati",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit"
+        }).format(new Date());
+        assert.equal(localDayState.todayWorkLogKey, `work_log_${kiritimatiDay.replaceAll("-", "_")}`);
+        pass("Runtime state returns the work-log key for the account's time zone");
 
         await putMemory(
             backend.baseUrl,
@@ -59,6 +82,8 @@ async function main() {
         });
         assert.equal(invariantProbe.canonicalAfterRollback, 0);
         assert.equal(invariantProbe.jobsAfterRollback, 0);
+        assert.equal(invariantProbe.unchangedWriteKeptVersion, true);
+        assert.equal(invariantProbe.revertedContentRequeued, true);
         assert.equal(invariantProbe.generationsBeforeActivation, 2);
         assert.equal(invariantProbe.generationsAfterStaleActivation, 2);
         assert.equal(invariantProbe.staleActivated, false);
@@ -407,6 +432,46 @@ async function main() {
         );
         assert.equal(acknowledgedSeries.localAlarmIds.length, 0, "acknowledged local alarm is already handled and unscheduled siblings need no local cancellation");
         pass("ALARM-DB-05 acknowledgement cancels every sibling in the exact generation");
+
+        const backlogFixture = await resetFixture(backend.baseUrl, "cancellation-backlog", { runtimeState: "idle" });
+        const backlogFireAt = new Date(Date.now() + 60_000).toISOString();
+        for (let index = 0; index < 201; index += 1) {
+            await api(backend.baseUrl, "/v1/alarms", {
+                method: "POST",
+                headers: authHeaders(),
+                body: JSON.stringify({
+                    id: `${backlogFixture.deviceId}-backlog-${index}`,
+                    deviceId: backlogFixture.deviceId,
+                    kind: "test",
+                    title: "Cancellation backlog probe",
+                    message: "Cancellation backlog probe",
+                    fireAt: backlogFireAt
+                })
+            });
+        }
+        const cancelledBacklog = await api(backend.baseUrl, "/v1/alarms/cancel", {
+            method: "POST",
+            headers: authHeaders(),
+            body: JSON.stringify({ deviceId: backlogFixture.deviceId, kind: "test" })
+        });
+        assert.equal(cancelledBacklog.count, 201);
+        const backlogUrl = `/v1/alarms/pending?deviceId=${encodeURIComponent(backlogFixture.deviceId)}&reconcile=true`;
+        const backlogHeaders = authHeaders(backlogFixture.deviceToken);
+        const firstBacklogBatch = await api(backend.baseUrl, backlogUrl, { headers: backlogHeaders });
+        assert.equal(firstBacklogBatch.cancelledSeriesIds.length, 200);
+        await api(backend.baseUrl, "/v1/alarms/reconcile", {
+            method: "POST",
+            headers: backlogHeaders,
+            body: JSON.stringify({
+                deviceId: backlogFixture.deviceId,
+                scheduled: [],
+                cancelledSeriesIds: firstBacklogBatch.cancelledSeriesIds
+            })
+        });
+        const finalBacklogBatch = await api(backend.baseUrl, backlogUrl, { headers: backlogHeaders });
+        assert.equal(finalBacklogBatch.cancelledSeriesIds.length, 1);
+        assert.ok(!firstBacklogBatch.cancelledSeriesIds.includes(finalBacklogBatch.cancelledSeriesIds[0]));
+        pass("Cancellation backlogs drain in batches the client can confirm");
 
         await putMemory(
             backend.baseUrl,
