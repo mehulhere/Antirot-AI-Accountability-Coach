@@ -722,9 +722,9 @@ async fn recover_incomplete_tool_batch(
     turn_id: &str,
     lease_token: &str,
     messages: &mut Vec<LlmMessage>,
-) -> AppResult<Option<(String, String, ToolOutcome)>> {
+) -> AppResult<()> {
     let Some(plan) = persisted_tool_batch(messages) else {
-        return Ok(None);
+        return Ok(());
     };
     let missing_ids = plan
         .missing_calls
@@ -734,61 +734,54 @@ async fn recover_incomplete_tool_batch(
     let decoded = decode_tool_batch(&plan.all_calls).map_err(|err| {
         AppError::BadRequest(format!("Persisted coach tool batch is invalid: {err}"))
     })?;
-    let mut curated = None;
-    renew_chat_turn(client, turn_id, lease_token).await?;
+    let mut pending = Vec::with_capacity(plan.missing_calls.len());
     for (call, decoded) in plan.all_calls.into_iter().zip(decoded) {
-        let is_missing = missing_ids.contains(call.id.as_str());
-        let outcome = if is_missing {
-            execute_tool_atomically(
-                client,
-                &call,
-                decoded,
-                AtomicToolExecution {
-                    config,
-                    user_id,
-                    user_message,
-                    turn_id,
-                    lease_token,
-                    failure_injection: AtomicFailureInjection::None,
-                },
-            )
+        if missing_ids.contains(call.id.as_str()) {
+            pending.push((call, decoded));
+            continue;
+        }
+        let outcome = load_tool_outcome(client, turn_id, &tool_call_fingerprint(&call))
             .await?
-        } else {
-            load_tool_outcome(client, turn_id, &tool_call_fingerprint(&call))
-                .await?
-                .ok_or_else(|| {
-                    AppError::BadRequest(format!(
-                        "Persisted tool result {} is missing its typed outcome",
-                        call.id
-                    ))
-                })?
-        };
+            .ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "Persisted tool result {} is missing its typed outcome",
+                    call.id
+                ))
+            })?;
         if !outcome.is_success() {
             return Err(AppError::BadRequest(format!(
                 "Coach action failed during turn recovery: {}",
                 outcome.message()
             )));
         }
-        if should_return_curated_tool_reply(&call.function.name, &outcome, &call.function.arguments)
-        {
-            curated = Some((
-                call.function.name.clone(),
-                call.function.arguments.clone(),
-                outcome.clone(),
-            ));
-        }
-        if is_missing {
-            messages.push(LlmMessage {
-                role: "tool".to_string(),
-                content: Some(outcome.provider_content()),
-                tool_calls: None,
-                tool_call_id: Some(call.id),
-                name: Some(call.function.name),
-            });
-            process_pending_effects(client, config, user_id).await?;
-        }
     }
-    Ok(curated)
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    renew_chat_turn(client, turn_id, lease_token).await?;
+    let outcomes = execute_tool_batch_atomically(
+        client,
+        pending,
+        AtomicToolExecution {
+            config,
+            user_id,
+            user_message,
+            turn_id,
+            lease_token,
+            failure_injection: AtomicFailureInjection::None,
+        },
+    )
+    .await?;
+    messages.extend(outcomes.into_iter().map(|(call, outcome)| LlmMessage {
+        role: "tool".to_string(),
+        content: Some(outcome.provider_content()),
+        tool_calls: None,
+        tool_call_id: Some(call.id),
+        name: Some(call.function.name),
+    }));
+    process_pending_effects(client, config, user_id).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2834,133 +2827,6 @@ async fn execute_tool_batch_atomically(
     Ok(executed)
 }
 
-async fn execute_tool_atomically(
-    client: &mut tokio_postgres::Client,
-    call: &LlmToolCall,
-    decoded: ToolInput,
-    execution: AtomicToolExecution<'_>,
-) -> AppResult<ToolOutcome> {
-    let AtomicToolExecution {
-        config,
-        user_id,
-        user_message,
-        turn_id,
-        lease_token,
-        failure_injection,
-    } = execution;
-    let fingerprint = tool_call_fingerprint(call);
-    let read_only_outcome = match &decoded {
-        ToolInput::MemorySearch(input) => Some(
-            execute_memory_search(client, config, user_id, input.query.as_str(), input.limit).await,
-        ),
-        _ => None,
-    };
-
-    let transaction = client.transaction().await?;
-    let fence = transaction
-        .query_opt(tool_fence_query(), &[&turn_id, &lease_token])
-        .await?;
-    let Some(fence) = fence else {
-        return Err(AppError::Conflict(
-            "chat turn lease was fenced before tool commit; retry shortly".to_string(),
-        ));
-    };
-    if let Some(outcome) = load_tool_outcome(&transaction, turn_id, &fingerprint).await? {
-        transaction.commit().await?;
-        return Ok(outcome);
-    }
-
-    let outcome = match read_only_outcome {
-        Some(outcome) => outcome,
-        None => {
-            execute_decoded_tool(&transaction, config, user_id, &call.function.name, decoded).await
-        }
-    };
-    if !outcome.is_success() {
-        transaction.rollback().await?;
-        persist_fenced_tool_outcome(
-            client,
-            user_id,
-            turn_id,
-            lease_token,
-            call,
-            &fingerprint,
-            &outcome,
-        )
-        .await?;
-        return Ok(outcome);
-    }
-
-    if let Some(err) = injected_atomic_failure(failure_injection) {
-        transaction.rollback().await?;
-        return Err(err);
-    }
-
-    let current_curated: Option<String> = fence.get("curated_reply");
-    let next_curated = advance_curated_reply(
-        current_curated.clone(),
-        &call.function.name,
-        &outcome,
-        user_message,
-        &call.function.arguments,
-    );
-    if next_curated != current_curated {
-        let updated = transaction
-            .execute(
-                "UPDATE chat_turns SET curated_reply = $3, updated_at = now()
-                 WHERE id = $1 AND lease_token = $2 AND status = 'processing'
-                   AND lease_expires_at > now()",
-                &[&turn_id, &lease_token, &next_curated],
-            )
-            .await?;
-        if updated != 1 {
-            return Err(AppError::Conflict(
-                "chat turn lease was fenced before curated reply commit".to_string(),
-            ));
-        }
-    }
-
-    save_tool_outcome(&transaction, turn_id, call, &fingerprint, &outcome).await?;
-    persist_tool_protocol_message(&transaction, user_id, turn_id, call, &fingerprint, &outcome)
-        .await?;
-    enqueue_derived_effects(
-        &transaction,
-        turn_id,
-        &fingerprint,
-        user_id,
-        &call.function.name,
-    )
-    .await?;
-    transaction.commit().await?;
-    Ok(outcome)
-}
-
-async fn persist_fenced_tool_outcome(
-    client: &mut tokio_postgres::Client,
-    user_id: &str,
-    turn_id: &str,
-    lease_token: &str,
-    call: &LlmToolCall,
-    fingerprint: &str,
-    outcome: &ToolOutcome,
-) -> AppResult<()> {
-    let transaction = client.transaction().await?;
-    if transaction
-        .query_opt(tool_fence_query(), &[&turn_id, &lease_token])
-        .await?
-        .is_none()
-    {
-        return Err(AppError::Conflict(
-            "chat turn lease was fenced before tool outcome commit; retry shortly".to_string(),
-        ));
-    }
-    save_tool_outcome(&transaction, turn_id, call, fingerprint, outcome).await?;
-    persist_tool_protocol_message(&transaction, user_id, turn_id, call, fingerprint, outcome)
-        .await?;
-    transaction.commit().await?;
-    Ok(())
-}
-
 async fn persist_tool_protocol_message<C>(
     client: &C,
     user_id: &str,
@@ -3946,6 +3812,87 @@ fn get_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL in DATABASE_URL and test admin/device tokens"]
+    async fn recovering_tool_batch_rolls_back_when_a_later_tool_fails() -> anyhow::Result<()> {
+        let config = Config::from_env()?;
+        let pool = crate::db::create_pool(&config.database_url).await?;
+        crate::db::migrate(&pool).await?;
+        let user_id = Uuid::new_v4().to_string();
+        let email = format!("{user_id}@test.invalid");
+        let mut client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO users (id, email) VALUES ($1, $2)",
+                &[&user_id, &email],
+            )
+            .await?;
+
+        let TurnClaim::Acquired {
+            turn_id,
+            lease_token,
+        } = claim_chat_turn(&pool, &user_id, "Recover a two-tool response", None).await?
+        else {
+            unreachable!("a new request must acquire a turn");
+        };
+        let calls = [
+            (
+                "append",
+                "patch_file",
+                "<<<<<<< SEARCH\n=======\nnew memory\n>>>>>>> REPLACE",
+            ),
+            (
+                "missing",
+                "patch_file",
+                "<<<<<<< SEARCH\nmissing content\n=======\nreplacement\n>>>>>>> REPLACE",
+            ),
+        ];
+        let mut messages = vec![LlmMessage {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: Some(
+                calls
+                    .into_iter()
+                    .map(|(id, name, patch)| LlmToolCall {
+                        id: id.into(),
+                        r#type: "function".into(),
+                        function: LlmFunctionCall {
+                            name: name.into(),
+                            arguments: json!({ "file_path": "behavior.md", "patch": patch })
+                                .to_string(),
+                        },
+                        extra_content: None,
+                    })
+                    .collect(),
+            ),
+            tool_call_id: None,
+            name: None,
+        }];
+
+        assert!(recover_incomplete_tool_batch(
+            &mut client,
+            &config,
+            &user_id,
+            "Recover a two-tool response",
+            &turn_id,
+            &lease_token,
+            &mut messages,
+        )
+        .await
+        .is_err());
+        assert!(client
+            .query_opt(
+                "SELECT 1 FROM user_memories WHERE user_id=$1 AND memory_key='behavior'",
+                &[&user_id],
+            )
+            .await?
+            .is_none());
+        client
+            .execute("DELETE FROM users WHERE id=$1", &[&user_id])
+            .await?;
+        Ok(())
+    }
 
     #[test]
     fn state_alarm_kinds_use_the_canonical_transport_contract() {
