@@ -28,7 +28,7 @@
     /* Text */
     --text:            #F5F5F5;
     --text-secondary:  #8E8E93;
-    --text-muted:      #48484A;
+    --text-muted:      #929298;
 
     /* Borders */
     --border:          rgba(255,255,255,0.06);
@@ -1447,20 +1447,21 @@ button, input, textarea { font-family: inherit; font-size: inherit; }
 }
 
 /* ── Scroll Animations ──────────────────────────────────────────── */
-.animate-on-scroll {
+.reveal-enabled .animate-on-scroll {
     opacity: 0;
     transform: translateY(28px);
     transition: opacity 0.55s ease, transform 0.55s ease;
 }
-.animate-on-scroll.visible {
+.reveal-enabled .animate-on-scroll.visible,
+.reveal-enabled .animate-on-scroll:focus-within {
     opacity: 1;
     transform: translateY(0);
 }
 
 /* Scroll-driven animations for modern browsers */
 @supports (animation-timeline: view()) {
-    .feature-card,
-    .step-card {
+    .reveal-enabled .feature-card,
+    .reveal-enabled .step-card {
         animation: scrollReveal linear both;
         animation-timeline: view();
         animation-range: entry 0% entry 30%;
@@ -1474,12 +1475,13 @@ button, input, textarea { font-family: inherit; font-size: inherit; }
 
 /* ── Reduced Motion ─────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
     *, *::before, *::after {
         animation-duration: 0.01ms !important;
         animation-iteration-count: 1 !important;
         transition-duration: 0.01ms !important;
     }
-    .animate-on-scroll {
+    .reveal-enabled .animate-on-scroll {
         opacity: 1;
         transform: none;
     }

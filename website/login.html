@@ -29,7 +29,7 @@
                     Antirot
                 </a>
                 <ul class="nav-links">
-                    <li><a href="index.html#features">Features</a></li>
+                    <li><a href="index.html#app">Features</a></li>
                     <li><a href="index.html#how">How It Works</a></li>
                     <li><a href="https://github.com/mehulhere/Antirot" target="_blank" rel="noopener">GitHub</a></li>
                 </ul>
@@ -42,7 +42,7 @@
                 <div class="auth-copy">
                     <p class="section-label">App Login</p>
                     <h1 class="section-title">Connect your phone<br>to the coach.</h1>
-                    <p class="section-subtitle">This is the login handoff page for the iOS and Android apps. Google and Apple account login will land here, then return a device token to the app.</p>
+                    <p class="section-subtitle">Sign in inside the Antirot app to connect your phone to your coach and alarms.</p>
                 </div>
 
                 <section class="auth-card" aria-labelledby="auth-heading">
@@ -50,49 +50,19 @@
                         <span class="auth-card-dot"></span>
                         <span class="auth-card-label">Antirot account</span>
                     </div>
-                    <h2 id="auth-heading" class="auth-heading">Sign in or connect manually</h2>
-                    <p class="auth-desc">
-                        OAuth is not enabled on this server yet. For now, use the
-                        device token flow. No fake buttons pretending to work.
-                    </p>
-
-                    <div class="auth-providers">
-                        <div class="auth-provider-btn" aria-disabled="true">
-                            <span class="auth-provider-icon">G</span>
-                            <span class="auth-provider-name">Continue with Google</span>
-                            <span class="auth-provider-state">Planned</span>
-                        </div>
-                        <div class="auth-provider-btn" aria-disabled="true">
-                            <span class="auth-provider-icon">A</span>
-                            <span class="auth-provider-name">Continue with Apple</span>
-                            <span class="auth-provider-state">Planned</span>
-                        </div>
-                    </div>
-
-                    <div class="auth-divider">Current test setup</div>
+                    <h2 id="auth-heading" class="auth-heading">Sign in with Google</h2>
 
                     <ol class="auth-steps">
                         <li>Open the Antirot app.</li>
-                        <li>Open Developer Settings.</li>
-                        <li>Paste the device token from your VPS backend env.</li>
-                        <li>Tap Register device.</li>
+                        <li>Choose Continue with Google on iOS or Sign in with Google on Android.</li>
+                        <li>Select your Google account and return to the app.</li>
                     </ol>
 
-                    <a class="btn-primary" href="index.html" style="width:100%; justify-content:center;">
+                    <a class="btn-primary" href="index.html#download" style="width:100%; justify-content:center;">
                         Back to app downloads
                     </a>
                 </section>
 
-                <div class="auth-notes">
-                    <div class="auth-note">
-                        <strong>Current MVP</strong>
-                        <span>Use the backend device token from your VPS developer settings.</span>
-                    </div>
-                    <div class="auth-note">
-                        <strong>Next auth step</strong>
-                        <span>Google and Apple sign-in will issue per-device tokens automatically.</span>
-                    </div>
-                </div>
             </div>
         </section>
     </main>

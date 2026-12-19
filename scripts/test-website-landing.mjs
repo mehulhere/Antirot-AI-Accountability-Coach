@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 
 const html = readFileSync("website/index.html", "utf8");
 const css = readFileSync("website/style.css", "utf8");
+const login = readFileSync("website/login.html", "utf8");
 
 const checks = [
     {
@@ -13,8 +14,18 @@ const checks = [
         pass: html.includes('href="https://github.com/mehulhere/Antirot/releases/latest/download/antirot.apk"'),
     },
     {
-        label: "iOS IPA download is present",
+        label: "TestFlight link is present",
         pass: html.includes('href="https://testflight.apple.com"'),
+    },
+    {
+        label: "sign-in help points to the native Google sign-in flow",
+        pass: login.includes("Continue with Google on iOS or Sign in with Google on Android")
+            && !login.includes("Paste the device token"),
+    },
+    {
+        label: "sign-in help links to real home-page locations",
+        pass: [...login.matchAll(/href="index\.html#([^"]+)"/gu)]
+            .every(([, fragment]) => html.includes(`id="${fragment}"`)),
     },
     {
         label: "new phone mockup visual is present",

@@ -32,7 +32,7 @@
                     <li><a href="#download">Download</a></li>
                     <li><a href="#app">The App</a></li>
                     <li><a href="#install-notes">Install Notes</a></li>
-                    <li><a href="tester.html">Simulator</a></li>
+                    <li><a href="tester.html">Developer Lab</a></li>
                     <li><a href="login.html">Sign In</a></li>
                     <li><a href="https://github.com/mehulhere/Antirot" target="_blank" rel="noopener">GitHub</a></li>
                 </ul>
@@ -136,11 +136,11 @@
                         <span class="stat-label">Rotters challenged</span>
                     </div>
                     <div class="stat-item animate-on-scroll">
-                        <span class="stat-value" data-target="4">0</span>
+                        <span class="stat-value" data-target="4">4</span>
                         <span class="stat-label">Native app surfaces</span>
                     </div>
                     <div class="stat-item animate-on-scroll">
-                        <span class="stat-value" data-target="1">0</span>
+                        <span class="stat-value" data-target="1">1</span>
                         <span class="stat-label">Backend brain</span>
                     </div>
                 </div>
@@ -193,7 +193,7 @@
                 </div>
             </section>
 
-            <section class="coach-flow">
+            <section class="coach-flow" id="how">
                 <div class="container coach-flow-grid">
                     <div class="animate-on-scroll">
                         <p class="section-label align-left">How it works</p>
@@ -242,17 +242,17 @@
                         </article>
                         <article class="install-card animate-on-scroll">
                             <span class="install-kicker">iOS</span>
-                            <h3>Sideload the unsigned IPA</h3>
-                            <p>Use SideStore or AltStore to sign and install the IPA. Some capabilities require the right entitlements, signed builds, or iOS version.</p>
+                            <h3>Install through TestFlight</h3>
+                            <p>Open your Antirot invitation on your iPhone and follow the TestFlight installation steps.</p>
                             <a href="https://testflight.apple.com" class="btn-primary" target="_blank" rel="noopener">Open TestFlight</a>
                         </article>
                         <article class="install-card secondary-card animate-on-scroll">
                             <span class="install-kicker">Developers</span>
                             <h3>Need the internals?</h3>
-                            <p>The Rust backend owns auth, chat, alarms, speech, memory, and provider routing. The simulator remains available for testing flows.</p>
+                            <p>Run the local Antirot Lab to test the backend’s chat, alarm, speech, and memory flows.</p>
                             <div class="card-actions">
                                 <a href="https://github.com/mehulhere/Antirot" target="_blank" rel="noopener" class="btn-secondary">GitHub</a>
-                                <a href="tester.html" class="btn-secondary">Open simulator</a>
+                                <a href="tester.html" class="btn-secondary">Developer Lab setup</a>
                             </div>
                         </article>
                     </div>
@@ -290,25 +290,30 @@
     </div>
 
     <script>
-        const observerOptions = {
-            threshold: 0.1,
-            rootMargin: '0px 0px -50px 0px'
-        };
+        const motionEnabled = 'IntersectionObserver' in window && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        if (motionEnabled) {
+            const observerOptions = {
+                threshold: 0.1,
+                rootMargin: '0px 0px -50px 0px'
+            };
 
-        const observer = new IntersectionObserver((entries) => {
-            entries.forEach((entry) => {
-                if (entry.isIntersecting) {
-                    entry.target.classList.add('visible');
-                    observer.unobserve(entry.target);
-                }
+            const observer = new IntersectionObserver((entries) => {
+                entries.forEach((entry) => {
+                    if (entry.isIntersecting) {
+                        entry.target.classList.add('visible');
+                        observer.unobserve(entry.target);
+                    }
+                });
+            }, observerOptions);
+
+            document.querySelectorAll('.animate-on-scroll').forEach((el) => {
+                observer.observe(el);
             });
-        }, observerOptions);
-
-        document.querySelectorAll('.animate-on-scroll').forEach((el) => {
-            observer.observe(el);
-        });
+            document.documentElement.classList.add('reveal-enabled');
+        }
 
         function animateCount(el, target, durationMs) {
+            if (!motionEnabled) { el.textContent = target.toLocaleString(); return; }
             const startTime = performance.now();
             el.textContent = '0';
 
@@ -360,19 +365,21 @@
         }
         initVisitorCounter();
 
-        const statObserver = new IntersectionObserver((entries) => {
-            entries.forEach((entry) => {
-                if (entry.isIntersecting) {
-                    const el = entry.target.querySelector('.stat-value[data-target]');
-                    if (el) {
-                        const target = parseInt(el.getAttribute('data-target'), 10);
-                        animateCount(el, target, 1200);
+        if (motionEnabled) {
+            const statObserver = new IntersectionObserver((entries) => {
+                entries.forEach((entry) => {
+                    if (entry.isIntersecting) {
+                        const el = entry.target.querySelector('.stat-value[data-target]');
+                        if (el) {
+                            const target = parseInt(el.getAttribute('data-target'), 10);
+                            animateCount(el, target, 1200);
+                        }
+                        statObserver.unobserve(entry.target);
                     }
-                    statObserver.unobserve(entry.target);
-                }
-            });
-        }, { threshold: 0.3 });
-        document.querySelectorAll('.stat-item').forEach((el) => statObserver.observe(el));
+                });
+            }, { threshold: 0.3 });
+            document.querySelectorAll('.stat-item').forEach((el) => statObserver.observe(el));
+        }
 
         window.addEventListener('scroll', () => {
             const nav = document.getElementById('nav');
