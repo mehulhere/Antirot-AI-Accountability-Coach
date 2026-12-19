@@ -21,13 +21,8 @@ const requiredBackendKeys = new Set([
     "ANTIROT_WORKSPACE_ID",
     "GOOGLE_CLOUD_CREDENTIALS",
     "RUST_LOG",
-    "FIREWORKS_BASE_URL",
-    "FIREWORKS_AUDIO_BASE_URL",
-    "FIREWORKS_API_KEY",
-    "FIREWORKS_STT_MODEL",
-    "ASYNC_BASE_URL",
-    "ASYNC_API_KEY",
-    "ASYNC_TTS_MODEL",
+    "SMALLEST_API_KEY",
+    "INWORLD_API_KEY",
     "ANTIROT_MEMORY_EMBEDDING_MODEL",
     "ANTIROT_MEMORY_EMBEDDING_FALLBACK_MODEL",
     "ANTIROT_MEMORY_GEMINI_API_KEY",
@@ -39,8 +34,7 @@ const optionalButUsefulKeys = new Set([
     "ANTIROT_APNS_KEY_ID",
     "ANTIROT_APNS_PRIVATE_KEY_PATH",
     "ANTIROT_APNS_TOPIC",
-    "ASYNC_TTS_API_KEY",
-    "ASYNC_TTS_VOICE_ID",
+    "INWORLD_TTS_VOICE_ID",
     "ANTIROT_MEMORY_VOYAGE_API_KEY",
 ]);
 
@@ -110,19 +104,6 @@ function isPlaceholder(value) {
     );
 }
 
-function displayValue(value) {
-    if (!value) {
-        return "<empty>";
-    }
-    if (/TOKEN|KEY|PASSWORD|SECRET|CREDENTIAL/i.test(value)) {
-        return "<redacted>";
-    }
-    if (value.length > 80) {
-        return `${value.slice(0, 77)}...`;
-    }
-    return value;
-}
-
 function printGroup(title, items) {
     if (items.length === 0) {
         return;
@@ -167,7 +148,7 @@ for (const key of exampleKeys) {
     }
 
     if (requiredBackendKeys.has(key) && isPlaceholder(targetEntry.value)) {
-        placeholders.push(`${key} at line ${targetEntry.line} = ${displayValue(targetEntry.value)}`);
+        placeholders.push(`${key} at line ${targetEntry.line}`);
         continue;
     }
 
@@ -175,7 +156,7 @@ for (const key of exampleKeys) {
         if (targetEntry.value.trim() === "") {
             optionalEmpty.push(`${key} at line ${targetEntry.line}`);
         } else if (isPlaceholder(targetEntry.value)) {
-            optionalPlaceholders.push(`${key} at line ${targetEntry.line} = ${displayValue(targetEntry.value)}`);
+            optionalPlaceholders.push(`${key} at line ${targetEntry.line}`);
         }
     }
 }

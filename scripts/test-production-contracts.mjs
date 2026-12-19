@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const functionBody = (source, name) => {
@@ -35,6 +39,25 @@ const [swiftApi, swiftModels, swiftCoach, androidApi, androidMain, androidAlarm,
     read("apps/backend/README.md"),
     read("env.example.txt")
 ]);
+
+const envFixtureDir = await mkdtemp(join(tmpdir(), "antirot-env-check-"));
+try {
+    const fixture = join(envFixtureDir, "target.env");
+    const privateValue = "synthetic-private-value";
+    await writeFile(fixture, `DATABASE_URL=postgres://user:${privateValue}@change-me.host/db\n`);
+    const result = spawnSync(process.execPath, [
+        fileURLToPath(new URL("./check-env.mjs", import.meta.url)),
+        fixture,
+        fileURLToPath(new URL("../env.example.txt", import.meta.url)),
+    ], { encoding: "utf8" });
+    assert.equal(result.status, 1);
+    assert.match(result.stdout, /Required keys still using placeholders\n- DATABASE_URL at line 1/u);
+    assert.match(result.stdout, /- SMALLEST_API_KEY\b/u);
+    assert.match(result.stdout, /- INWORLD_API_KEY\b/u);
+    assert.ok(!`${result.stdout}${result.stderr}`.includes(privateValue), "env diagnostics must never display values");
+} finally {
+    await rm(envFixtureDir, { recursive: true, force: true });
+}
 
 for (const [name, source] of [["iOS", swiftApi], ["Android", androidApi]]) {
     const paths = [...source.matchAll(/(?:path:\s*|request\("[A-Z]+",\s*|String path =\s*)"(\/[A-Za-z][^"\\]*)/gu)].map((match) => match[1]);
