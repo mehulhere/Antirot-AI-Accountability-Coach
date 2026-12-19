@@ -27,6 +27,7 @@ import com.google.android.gms.common.api.ApiException;
 
 import java.io.File;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -51,9 +52,11 @@ public class MainActivity extends android.app.Activity {
     private final StringBuilder coachLog = new StringBuilder();
     private final ArrayDeque<QueuedChatMessage> chatQueue = new ArrayDeque<>();
     private final ArrayDeque<File> speechQueue = new ArrayDeque<>();
+    private final List<File> voiceMessages = new ArrayList<>();
     private boolean chatQueueProcessing = false;
     private boolean speechQueueProcessing = false;
     private GentleVoiceRecorder voiceRecorder;
+    private MediaPlayer voicePlayer;
     private final Handler quickActionRefreshHandler = new Handler(Looper.getMainLooper());
     private final Runnable quickActionRefreshRunnable = new Runnable() {
         @Override
@@ -86,6 +89,18 @@ public class MainActivity extends android.app.Activity {
     protected void onPause() {
         quickActionRefreshHandler.removeCallbacks(quickActionRefreshRunnable);
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        releaseVoicePlayer();
+        File recording = voiceRecorder.stop();
+        if (recording != null) {
+            recording.delete();
+        }
+        voiceMessages.forEach(File::delete);
+        speechQueue.forEach(File::delete);
+        super.onDestroy();
     }
 
     private ScrollView buildView() {
@@ -186,6 +201,9 @@ public class MainActivity extends android.app.Activity {
         coachTranscript.setTextColor(0xFFF5F7FA);
         coachTranscript.setPadding(0, 10, 0, 8);
         root.addView(coachTranscript);
+        for (File file : voiceMessages) {
+            root.addView(button("Play voice message", () -> playVoiceMessage(file)));
+        }
 
         voiceButton = button("Speak", this::toggleVoice);
         root.addView(voiceButton);
@@ -338,7 +356,10 @@ public class MainActivity extends android.app.Activity {
         File file = speechQueue.poll();
         status.setText(speechQueue.isEmpty() ? "Transcribing" : "Transcribing (" + speechQueue.size() + " queued)");
         new AntirotApiClient(this).transcribeAudio(file, text -> runOnUiThread(() -> {
-            file.delete();
+            if (isDestroyed()) {
+                file.delete();
+                return;
+            }
             String trimmed = text == null ? "" : text.trim();
             if (trimmed.startsWith("🔴 FALLBACK:")) {
                 status.setText(trimmed);
@@ -419,6 +440,7 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void appendVoiceMessage(File file) {
+        voiceMessages.add(file);
         appendCoach("you", "Voice message");
         if (root == null) {
             return;
@@ -428,14 +450,27 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void playVoiceMessage(File file) {
+        releaseVoicePlayer();
         try {
-            MediaPlayer player = new MediaPlayer();
-            player.setDataSource(file.getAbsolutePath());
-            player.setOnCompletionListener(MediaPlayer::release);
-            player.prepare();
-            player.start();
+            voicePlayer = new MediaPlayer();
+            voicePlayer.setDataSource(file.getAbsolutePath());
+            voicePlayer.setOnCompletionListener(player -> {
+                if (player == voicePlayer) {
+                    releaseVoicePlayer();
+                }
+            });
+            voicePlayer.prepare();
+            voicePlayer.start();
         } catch (Exception error) {
+            releaseVoicePlayer();
             status.setText("Could not play voice message: " + error.getMessage());
+        }
+    }
+
+    private void releaseVoicePlayer() {
+        if (voicePlayer != null) {
+            voicePlayer.release();
+            voicePlayer = null;
         }
     }
 

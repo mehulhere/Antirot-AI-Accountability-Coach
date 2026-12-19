@@ -41,17 +41,33 @@ public class GentleVoiceRecorder {
 
     public void start(SegmentCallback callback) throws IOException {
         stopTimer();
-        currentFile = File.createTempFile("antirot-voice-", ".m4a", context.getCacheDir());
-        recorder = new MediaRecorder();
-        recorder.setAudioSource(MediaRecorder.AudioSource.MIC);
-        recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
-        recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
-        recorder.setAudioSamplingRate(44_100);
-        recorder.setAudioChannels(1);
-        recorder.setAudioEncodingBitRate(96_000);
-        recorder.setOutputFile(currentFile.getAbsolutePath());
-        recorder.prepare();
-        recorder.start();
+        File file = File.createTempFile("antirot-voice-", ".m4a", context.getCacheDir());
+        MediaRecorder pendingRecorder = null;
+        try {
+            pendingRecorder = new MediaRecorder();
+            pendingRecorder.setAudioSource(MediaRecorder.AudioSource.MIC);
+            pendingRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+            pendingRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            pendingRecorder.setAudioSamplingRate(44_100);
+            pendingRecorder.setAudioChannels(1);
+            pendingRecorder.setAudioEncodingBitRate(96_000);
+            pendingRecorder.setOutputFile(file.getAbsolutePath());
+            pendingRecorder.prepare();
+            pendingRecorder.start();
+        } catch (IOException | RuntimeException error) {
+            try {
+                if (pendingRecorder != null) {
+                    pendingRecorder.release();
+                }
+            } catch (RuntimeException releaseError) {
+                error.addSuppressed(releaseError);
+            } finally {
+                file.delete();
+            }
+            throw error;
+        }
+        recorder = pendingRecorder;
+        currentFile = file;
         long now = System.currentTimeMillis();
         startedAtMs = now;
         lastVoiceAtMs = now;
@@ -89,6 +105,10 @@ public class GentleVoiceRecorder {
 
         long now = System.currentTimeMillis();
         long elapsed = now - startedAtMs;
+        if (elapsed >= HARD_CLIP_MS) {
+            finishSegment();
+            return;
+        }
         int amplitude = 0;
         try {
             amplitude = recorder.getMaxAmplitude();
@@ -104,20 +124,23 @@ public class GentleVoiceRecorder {
 
         long silence = now - lastVoiceAtMs;
         boolean settledSilence = silence >= SETTLED_SILENCE_MS;
-        boolean shouldFlush = elapsed >= HARD_CLIP_MS ||
-                (elapsed >= PREFERRED_CLIP_MS && settledSilence) ||
+        boolean shouldFlush = (elapsed >= PREFERRED_CLIP_MS && settledSilence) ||
                 (elapsed >= MINIMUM_CLIP_MS && settledSilence);
 
         if (shouldFlush) {
-            SegmentCallback savedCallback = callback;
-            File file = stop();
-            if (file != null && savedCallback != null) {
-                savedCallback.onSegmentReady(file);
-            }
+            finishSegment();
             return;
         }
 
         handler.postDelayed(vadTick, 250);
+    }
+
+    private void finishSegment() {
+        SegmentCallback savedCallback = callback;
+        File file = stop();
+        if (file != null && savedCallback != null) {
+            savedCallback.onSegmentReady(file);
+        }
     }
 
     private void stopTimer() {

@@ -7,6 +7,8 @@ export default tseslint.config(
             "dist/**",
             "node_modules/**",
             ".firecrawl/**",
+            "apps/android/build/**",
+            "apps/android/app/build/**",
             "apps/frontend/.next/**",
             "apps/frontend/next-env.d.ts",
             "apps/frontend/public/vad/**"
