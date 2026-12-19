@@ -59,29 +59,20 @@ jobs:
             exit 1
           fi
 
-          before="$(git rev-parse HEAD)"
-          git fetch origin main
-          target="$(git rev-parse origin/main)"
-
-          if [ "$before" = "$target" ]; then
-            echo "No new commit on origin/main. Nothing to restart."
-            exit 0
-          fi
-
           git pull --ff-only origin main
-          after="$(git rev-parse HEAD)"
-
-          if ! git diff --name-only "$before" "$after" | grep -Eq '^(apps/backend/|env\.example\.txt|docs/backend-vps-new-user\.md|\.github/workflows/deploy-backend-vps\.yml)'; then
-            echo "No backend deployment-relevant files changed. Nothing to restart."
-            exit 0
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            echo "Remote checkout is not at origin/main. Refusing to deploy a different revision." >&2
+            exit 1
           fi
 
           /home/antirot/.cargo/bin/cargo build --release --manifest-path apps/backend/Cargo.toml
-          cp apps/backend/target/release/antirot-backend /tmp/antirot-backend.new
-          chmod 755 /tmp/antirot-backend.new
-          mv -f /tmp/antirot-backend.new apps/backend/antirot-backend
+          staged_binary="$(mktemp apps/backend/.antirot-backend.XXXXXX)"
+          trap 'rm -f -- "$staged_binary"' EXIT
+          install -m 755 apps/backend/target/release/antirot-backend "$staged_binary"
+          mv -f -- "$staged_binary" apps/backend/antirot-backend
 
           sudo -n /usr/bin/systemctl restart antirot-backend.service
+          curl -fsS --retry 10 --retry-connrefused --retry-max-time 30 --max-time 5 \
+            http://127.0.0.1:8787/v1/health
           sudo -n /usr/bin/systemctl status antirot-backend.service --no-pager --full | sed -n '1,18p'
-          curl -fsS http://127.0.0.1:8787/health
           REMOTE

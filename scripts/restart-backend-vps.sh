@@ -88,9 +88,8 @@ logs_backend() {
 }
 
 restart_backend() {
-    ssh_vps "sudo -n /usr/bin/systemctl restart $SERVICE"
-    run_check "VPS-local backend health" local_health
-    run_check "public backend health" public_health
+    ssh_vps "sudo -n /usr/bin/systemctl restart $SERVICE" || return $?
+    health_all
 }
 
 edge_check() {
@@ -98,7 +97,7 @@ edge_check() {
 }
 
 listener_check() {
-    ssh_vps "ss -ltnp | grep -E '(:443|:80|:8787)\\b' || true"
+    ssh_vps "ports=\$(ss -ltnp) || exit \$?; printf '%s\n' \"\$ports\" | grep -E '(:443|:80|:8787)\\b'"
 }
 
 health_all() {
@@ -117,12 +116,12 @@ edge_check_all() {
 }
 
 reload_nginx() {
-    ssh_vps 'sudo -n /usr/bin/systemctl reload nginx'
+    ssh_vps 'sudo -n /usr/bin/systemctl reload nginx' || return $?
     run_check "public backend health" public_health
 }
 
 restart_nginx() {
-    ssh_vps 'sudo -n /usr/bin/systemctl restart nginx'
+    ssh_vps 'sudo -n /usr/bin/systemctl restart nginx' || return $?
     run_check "public backend health" public_health
 }
 

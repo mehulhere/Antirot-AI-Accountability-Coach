@@ -19,6 +19,8 @@ const deploy = await readFile(path.join(workflowsDir, "deploy-backend-vps.yml"),
 assert.match(deploy, /ANTIROT_VPS_HOST_KEY/u, "deploy must use a configured host key");
 assert.match(deploy, /StrictHostKeyChecking=yes/u, "deploy must require the pinned host key");
 assert.doesNotMatch(deploy, /ssh-keyscan|accept-new/u, "deploy must not trust first-seen host keys");
+assert.doesNotMatch(deploy, /\bexit 0\b/u, "a deployment retry must rebuild even when the checkout is current");
+assert.match(deploy, /mktemp apps\/backend\//u, "the replacement binary must be staged next to the installed binary");
 
 const packageJson = JSON.parse(await readFile(path.join(repoRoot, "package.json"), "utf8"));
 assert.equal(
