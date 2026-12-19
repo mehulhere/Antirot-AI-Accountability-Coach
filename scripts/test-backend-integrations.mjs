@@ -39,7 +39,7 @@ try {
     const ttsAudio = await checkTts();
     generatedAudio = ttsAudio;
     await checkStt(ttsAudio);
-    await checkEmbeddingsViaMemory();
+    await checkMemory();
     await checkLlmChat();
 } finally {
     printResults();
@@ -90,7 +90,7 @@ async function checkTts() {
 async function checkStt(ttsAudio) {
     const started = Date.now();
     const audioFile = options.audioFile || ttsAudio?.filePath;
-    const contentType = options.audioContentType || ttsAudio?.contentType || contentTypeForPath(audioFile);
+    const contentType = options.audioContentType || (options.audioFile ? contentTypeForPath(audioFile) : ttsAudio?.contentType) || contentTypeForPath(audioFile);
     if (!audioFile) {
         skip("stt", started, "No audio available. Fix TTS or pass --audio-file path/to/voice.m4a.");
         return;
@@ -121,28 +121,15 @@ async function checkStt(ttsAudio) {
     }
 }
 
-async function checkEmbeddingsViaMemory() {
+async function checkMemory() {
     const started = Date.now();
-    const marker = `antirot embedding smoke ${Date.now()}`;
-    const paragraph = [
-        `# Integration Smoke Memory`,
-        `Marker: ${marker}`,
-        "This memory is intentionally long enough to create several chunks.",
-        "The backend should index it through Gemini embeddings, with Voyage as fallback if configured.",
-        "The content repeats product words like focus, sleep, routine, accountability, and work session."
-    ].join("\n");
-    const content = Array.from({ length: 45 }, (_, index) => `${paragraph}\nChunk line ${index + 1}.`).join("\n\n");
-
+    // The authenticated account may contain real coaching data. Never replace it during a smoke test.
     try {
-        const body = await requestJson("/v1/memory/longterm", {
-            method: "PUT",
-            body: { content }
-        });
-        assert(body.ok === true, "memory update response missing ok=true");
-        assert(body.key === "longterm", "memory update response key mismatch");
-        pass("embeddings", started, "memory update completed; backend attempted semantic indexing; check backend logs for provider fallback warnings");
+        const body = await requestJson("/v1/memory/longterm");
+        assert(body.ok === true && body.key === "longterm" && typeof body.content === "string", "invalid memory response");
+        pass("memory", started, "memory read succeeded. Embedding generation was not tested.");
     } catch (error) {
-        failResult("embeddings", started, error.message);
+        failResult("memory", started, error.message);
     }
 }
 
@@ -347,7 +334,7 @@ Checks:
   health       GET  /v1/health
   tts          POST /v1/speech/synthesize
   stt          POST /v1/speech/transcribe
-  embeddings   PUT  /v1/memory/longterm, which triggers semantic indexing; check backend logs for fallback warnings
+  memory       GET  /v1/memory/longterm (read only, no embedding generation)
   llm          POST /v1/chat
 `);
 }

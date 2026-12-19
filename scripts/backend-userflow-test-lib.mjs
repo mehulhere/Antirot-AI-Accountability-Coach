@@ -324,7 +324,14 @@ export async function api(baseUrl, pathName, options = {}) {
     return body;
 }
 
-export function authHeaders(token = process.env.ANTIROT_ADMIN_TOKEN || readDotEnv().ANTIROT_ADMIN_TOKEN || defaultAdminToken) {
+function configuredAdminToken() {
+    const dotEnv = readDotEnv();
+    // A spawned backend always uses its disposable token, even in a configured checkout.
+    if (!process.env.ANTIROT_BACKEND_URL && !dotEnv.ANTIROT_BACKEND_URL) return defaultAdminToken;
+    return process.env.ANTIROT_ADMIN_TOKEN || dotEnv.ANTIROT_ADMIN_TOKEN || defaultAdminToken;
+}
+
+export function authHeaders(token = configuredAdminToken()) {
     return { Authorization: `Bearer ${token}` };
 }
 
@@ -335,7 +342,7 @@ export async function resetFixture(baseUrl, label, options = {}) {
     const deviceToken = `token-${safe}-${Date.now()}`;
     const snapshot = await api(baseUrl, "/v1/test/reset", {
         method: "POST",
-        headers: authHeaders(),
+        headers: authHeaders(options.adminToken),
         body: JSON.stringify({ userId, deviceId, deviceToken, runtimeState: options.runtimeState })
     });
     return { userId, deviceId, deviceToken, snapshot };
@@ -357,9 +364,9 @@ export async function runToolWithFailure(baseUrl, userId, name, args = {}) {
     });
 }
 
-export async function snapshot(baseUrl, userId, deviceId) {
+export async function snapshot(baseUrl, userId, deviceId, adminToken) {
     return await api(baseUrl, `/v1/test/state?userId=${encodeURIComponent(userId)}&deviceId=${encodeURIComponent(deviceId)}`, {
-        headers: authHeaders()
+        headers: authHeaders(adminToken)
     });
 }
 

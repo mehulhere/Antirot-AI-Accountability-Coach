@@ -85,7 +85,8 @@ function hashFiles(files) {
 }
 
 function buildSuiteSignature() {
-    const { hasVertexCredentials, tailoredProvider, tailoredModel } = resolveTailoredLlmConfig();
+    const { dotEnv, hasVertexCredentials, tailoredProvider, tailoredModel } = resolveTailoredLlmConfig();
+    const target = (process.env.ANTIROT_BACKEND_URL || dotEnv.ANTIROT_BACKEND_URL || "local").replace(/\/+$/u, "");
     const promptFingerprint = hashFiles(promptFingerprintFiles);
     const suiteFingerprint = hashFiles(suiteFingerprintFiles);
     return {
@@ -97,6 +98,7 @@ function buildSuiteSignature() {
         cacheKey: crypto
             .createHash("sha256")
             .update(JSON.stringify({
+                target,
                 provider: tailoredProvider,
                 model: tailoredModel,
                 promptFingerprint,
@@ -285,7 +287,8 @@ async function main() {
     const suiteSignature = buildSuiteSignature();
     const transcriptCache = loadTranscriptCache();
     const cachedSuite = transcriptCache.entries?.[suiteSignature.cacheKey];
-    const bypassTranscriptCache = process.env.ANTIROT_LLM_TRANSCRIPT_CACHE_BYPASS === "1";
+    const bypassTranscriptCache = process.env.ANTIROT_LLM_TRANSCRIPT_CACHE_BYPASS === "1"
+        || process.env.ANTIROT_LLM_REGRESSION_RESET === "1";
     console.log(
         `LLM suite signature: provider=${suiteSignature.provider} model=${suiteSignature.model} prompt=${suiteSignature.promptFingerprint.slice(0, 12)} suite=${suiteSignature.suiteFingerprint.slice(0, 12)}`
     );
@@ -297,13 +300,13 @@ async function main() {
         return;
     }
     if (bypassTranscriptCache) {
-        console.log("Transcript cache bypassed by ANTIROT_LLM_TRANSCRIPT_CACHE_BYPASS=1");
+        console.log("Transcript cache and checkpoint bypassed for a fresh run");
     } else {
         console.log(`CACHE MISS: no complete transcript for ${suiteSignature.cacheKey}`);
     }
 
     let progress = loadProgress();
-    if (progress.cache?.key !== suiteSignature.cacheKey) {
+    if (bypassTranscriptCache || progress.cache?.key !== suiteSignature.cacheKey) {
         progress = {
             lastPassed: 0,
             passed: [],

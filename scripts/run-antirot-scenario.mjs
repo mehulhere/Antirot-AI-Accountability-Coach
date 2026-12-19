@@ -178,11 +178,7 @@ function resolveAdminToken(baseUrl) {
     if (dotEnv.ANTIROT_ADMIN_TOKEN) {
         return dotEnv.ANTIROT_ADMIN_TOKEN.trim();
     }
-    const vpsToken = readVpsAdminToken();
-    if (vpsToken) {
-        return vpsToken;
-    }
-    throw new Error("Missing ANTIROT_ADMIN_TOKEN and could not read it over ssh antirot.");
+    throw new Error("Missing ANTIROT_ADMIN_TOKEN for this backend.");
 }
 
 function runPaths(runsDir, runId) {
@@ -435,7 +431,7 @@ async function saveReportToBackend(run, reportMarkdown) {
 }
 
 async function createFreshRun(args, scenario, adminToken) {
-    const fixture = await resetFixture(args.baseUrl, slug(scenario.name));
+    const fixture = await resetFixture(args.baseUrl, slug(scenario.name), { adminToken });
     return {
         id: `${new Date().toISOString().replace(/[:.]/gu, "-")}-${slug(scenario.name)}`,
         name: scenario.name,
@@ -459,7 +455,7 @@ async function createFreshRun(args, scenario, adminToken) {
 async function runMessages(args, run, messages, adminToken) {
     for (const message of messages) {
         const sent = await sendChat(run.baseUrl, run.deviceToken, message);
-        const state = await snapshot(run.baseUrl, run.userId, run.deviceId);
+        const state = await snapshot(run.baseUrl, run.userId, run.deviceId, adminToken);
         run.turns.push({
             at: nowIso(),
             user: message,
@@ -496,11 +492,15 @@ async function main() {
         return;
     }
 
-    const adminToken = resolveAdminToken(args.baseUrl);
-    process.env.ANTIROT_ADMIN_TOKEN = adminToken;
+    const previousRun = args.reportRun || args.continueRun;
+    const saved = previousRun ? loadRun(args.runsDir, previousRun) : null;
+    if (saved && saved.baseUrl.replace(/\/+$/u, "") !== args.baseUrl.replace(/\/+$/u, "")) {
+        throw new Error("Saved backend does not match the configured target. Pass the original --base-url to resume.");
+    }
+    const adminToken = resolveAdminToken(saved?.baseUrl ?? args.baseUrl);
 
     if (args.reportRun) {
-        const run = loadRun(args.runsDir, args.reportRun);
+        const run = saved;
         run.latestMemory = await loadMemory(run.baseUrl, run.deviceToken);
         run.diagnostics = await loadDiagnostics(run.baseUrl, run.userId, adminToken);
         run.checkResults = applyChecks(run.checks || [], run.turns);
@@ -522,7 +522,7 @@ async function main() {
     let run;
     let messages;
     if (args.continueRun) {
-        run = loadRun(args.runsDir, args.continueRun);
+        run = saved;
         messages = args.message ? [args.message] : [];
         if (!messages.length) {
             throw new Error("--continue requires --message for the next user turn.");
