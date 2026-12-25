@@ -63,7 +63,7 @@ Fresh setup:
 cd /opt
 sudo rm -rf /opt/antirot
 sudo chown antirot:antirot /opt
-git clone https://github.com/mehulhere/Antirot.git antirot
+git clone https://github.com/mehulhere/Antirot-AI-Accountability-Coach.git antirot
 cd /opt/antirot
 
 cargo build --release --manifest-path apps/backend/Cargo.toml
@@ -72,7 +72,7 @@ cp apps/backend/target/release/antirot-backend apps/backend/antirot-backend
 
 Placeholder notes:
 
-- The repo URL is already filled in: `https://github.com/mehulhere/Antirot.git`.
+- The repo URL is already filled in: `https://github.com/mehulhere/Antirot-AI-Accountability-Coach.git`.
 - Run `sudo rm -rf /opt/antirot` only when you intentionally want a fresh checkout.
 
 ## 5. Create Postgres Database

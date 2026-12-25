@@ -1,50 +1,41 @@
 # Antirot
 
-Antirot is an AI-powered ADHD accountability coach. It acts like a strict, intelligent sports coach: high standards, rare praise, sharp reminders, behavioral memory, and pressure that redirects drift into action.
+Antirot is a voice and text accountability coach for people with ADHD. It helps you pick a task small enough to start, decide how long to work and check in when the time is up. The native iOS and Android apps share session state through a Rust and PostgreSQL backend.
 
-The product has four supported surfaces:
+## A work session
 
-- `apps/backend/`: Rust backend API for auth, chat, alarms, speech, memory, and mobile sync.
-- `apps/ios/`: native SwiftUI iOS app with AlarmKit, Screen Time, widgets, chat, speech-to-text, and text-to-speech.
-- `apps/android/`: Android APK client for auth, alarms, and coach interaction.
-- `website/tester.html`: frontend tester for backend development.
+Suppose you tell the coach, “I need to finish my app.” It asks for a specific first step and a time commitment. Once you choose “write the first onboarding test in 20 minutes,” the coach can start a timed session and schedule reminders on your registered devices.
 
-## Architecture
+- **During the session**, you can extend the timer, ask for a break or save an unrelated idea for later. The coach considers elapsed time and the reason for stopping.
+- **At check-in**, the coach asks how much time you spent focused. It uses your answer to suggest another task or a break. The timer alone cannot tell how much work you did.
+- **Across sessions**, the coach can recall goals, routines and past work. It uses these details to make suggestions specific to your day.
 
-```text
-iOS app / Android app / tester frontend
-              |
-              v
-      Antirot Backend (Rust)
-              |
-              v
- Vertex Gemini 3.5 Flash, Smallest STT, Inworld TTS, Gemini embeddings with Voyage fallback
-```
+## How the coach takes action
 
-State, alarms, memory maintenance, and provider routing are backend-owned. The LLM receives coaching context, not backend control architecture.
+| Component | Responsibility |
+| --- | --- |
+| [Coach instructions](apps/backend/src/prompt.rs) | Turn a broad goal into a concrete task, handle early stops and respect recovery needs. |
+| [Tool execution](apps/backend/src/llm.rs) | Validate model requests, apply changes in PostgreSQL transactions and reuse recorded results when a turn resumes. |
+| [Memory](apps/backend/src/memory.rs) | Index work logs and summaries asynchronously. Combine keyword and vector search when embeddings are available and fall back to keyword search when needed. |
+| [Alarms](apps/backend/src/alarm.rs) | Store reminders by device and session so the clients can reconcile changes when a user switches activities. |
+
+The model proposes actions. The backend owns timers, work logs and alarms. If a tool in a batch fails, the transaction rolls back pending changes. If an interrupted turn resumes, the backend checks for completed calls before executing missing work.
+
+## Repository guide
+
+- [Rust API](apps/backend/README.md) covers setup, storage, speech and device pairing.
+- [iOS](apps/ios/README.md) uses SwiftUI, AlarmKit and widgets.
+- [Android](apps/android/README.md) provides coach chat, voice input and local alarms.
+- [Antirot Lab](apps/frontend/) exercises app flows in a browser. Run `npm run frontend:dev` from the repository root after installing dependencies. The lab defaults to the hosted API.
 
 ## Backend
 
 ```bash
 cd apps/backend
-cp ../../env.example.txt .env
-cargo run
+cp -n ../../env.example.txt .env
 ```
 
-Key environment variables:
-
-```text
-ANTIROT_BACKEND_BIND=127.0.0.1:8787
-DATABASE_URL=postgres://antirot_backend:secret@localhost/antirot_backend
-ANTIROT_ADMIN_TOKEN=long-random-admin-token
-ANTIROT_DEVICE_TOKEN=long-random-device-token
-GOOGLE_CLOUD_CREDENTIALS={...vertex service account json...}
-GOOGLE_IOS_CLIENT_ID=your-google-ios-client-id
-GOOGLE_WEB_CLIENT_ID=your-google-web-client-id
-NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID=your-google-web-client-id
-```
-
-See [apps/backend/README.md](apps/backend/README.md) and [docs/backend-vps-new-user.md](docs/backend-vps-new-user.md).
+Follow the [backend guide](apps/backend/README.md) to configure PostgreSQL, authentication and provider credentials before running `cargo run` from `apps/backend`. Keep secrets on the server. For deployment, see the [VPS guide](docs/backend-vps-new-user.md).
 
 ## Apps
 
@@ -66,17 +57,13 @@ gradle assembleDebug
 
 No Gradle wrapper is currently checked in, so use Android Studio or a locally installed `gradle` binary.
 
-## Frontend Tester
-
-Serve the repo locally and open `website/tester.html`.
-
-```bash
-python3 -m http.server 8000
-```
-
-Then load `http://localhost:8000/website/tester.html`.
-
 ## Testing
+
+The [conversation scenarios](scripts/test-backend-userflows-llm.mjs) check how chat changes session state and scheduled alarms. The [LLM judge](scripts/test-llm-judge-quality.mjs) separately evaluates recorded replies for stale context, unsafe advice, specificity and conversational quality. For example, a session can end correctly while the reply still gives conflicting instructions.
+
+Run `npm run test:llm-judge-rubric` to check the scoring rules offline. A live evaluation requires a configured test backend and model credentials. Run `npm run test:backend-userflows-llm` before `npm run test:llm-judge-quality`. Review flagged conversations locally and keep transcripts out of version control.
+
+### Local checks
 
 ```bash
 npm run lint
