@@ -1,12 +1,14 @@
 # Antirot engineering guide
 
+Use only Astra 6.3 (`gpt-6.3-astra`) for every delegated task, including routine checks, builds and tests. If Astra 6.3 is unavailable, keep the work in the main agent. Do not substitute another model.
+
 Read [agent orientation](readme_agent.md) at the start of a session. Check the [product overview](README.md), [system design](docs/HLD.md), [implementation details](docs/LLD.md) and the affected source before editing. Existing local work may differ from the published version.
 
 ## Ownership and review
 
 - The Rust API in `apps/backend/` owns authentication, durable coach decisions, tools, task and session state, alarms, speech and memory. Trace state-changing turns through persistence, replay and device reconciliation. Preserve time zones, account boundaries, request identity and alarm generations.
 - SwiftUI lives in `apps/ios/`. Check AlarmKit, widgets and Screen Time consumers of changed state. The native client in `apps/android/` also schedules local alarms. The Next.js lab in `apps/frontend/` targets the hosted API by default. Keep the retired tester retired.
-- Use Astra 6.3 when available for cross-client changes, replay failures and reasoning about coach behavior. Independent reviewers can test client behavior and backend invariants separately. Give one owner the shared contract and check both clients against the final version.
+- Trace cross-client changes and replay failures through both persisted state and visible coach behavior. Independent reviewers can test client behavior and backend invariants separately. Give one owner the shared contract and check both clients against the final version.
 - Follow nearby language conventions. Prefer the smallest durable fix. Continue through validation and ask only for material choices about product behavior, cost, access or external effects.
 
 ## Coach quality and safety
