@@ -9,6 +9,15 @@ The Antirot backend is the single Rust API server for mobile apps, the loopback-
 - Tokio
 - Postgres
 
+## From a message to a session
+
+1. The client submits a message to `POST /v1/chat`. The [coach](src/llm.rs) assembles the current session, planned work, routines and relevant history.
+2. The model can request a tool such as `start_session`, `extend_session`, `end_session` or `start_break`. The backend validates the arguments before applying the batch.
+3. A PostgreSQL transaction records the effects and tool outcomes. A failed batch rolls back. Recovery checks the turn ID and a fingerprint of each call so a completed action can reuse its recorded outcome.
+4. A change of activity replaces the active alarm series. Clients reconcile scheduled and cancelled alarms with the server. [Memory indexing](src/memory.rs) runs separately so a failed embedding request does not undo a session.
+
+The [conversation tests](../../scripts/test-backend-userflows-llm.mjs) check state transitions and alarm families. The [judge rubric](../../scripts/llm-judge-rubric.mjs) scores the quality of the replies separately.
+
 ## Environment
 
 Start from `env.example.txt` at the repo root.
@@ -44,13 +53,13 @@ Health:
 curl http://127.0.0.1:8787/v1/health
 ```
 
-Chat:
+For a chat request, set `SESSION_TOKEN` in your shell to a valid test session token for this server. Send a new UUID for each new turn and reuse that UUID only when retrying the same turn.
 
 ```bash
 curl -X POST http://127.0.0.1:8787/v1/chat \
-  -H "Authorization: Bearer $ANTIROT_ADMIN_TOKEN" \
+  -H "Authorization: Bearer ${SESSION_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d '{"message":"Hello Coach!"}'
+  -d '{"message":"Help me choose a first task","requestId":"550e8400-e29b-41d4-a716-446655440000"}'
 ```
 
 ## Endpoints

@@ -16,7 +16,7 @@ Antirot has one supported product architecture:
 - `apps/ios/`: native SwiftUI app with AlarmKit, Screen Time, widgets, speech-to-text, text-to-speech, and in-app chat.
 - `apps/android/`: Android APK client for auth, alarms, and coach interaction.
 - `apps/frontend/`: Next.js Antirot Lab for testing backend and app-like flows before TestFlight/APK builds.
-- `website/tester.html`: legacy static frontend tester.
+- `website/tester.html`: retirement notice for the old tester. Use the loopback lab instead.
 
 LLM routing for tailored/default users should use Vertex with Gemini 3.5 Flash whenever `GOOGLE_CLOUD_CREDENTIALS` is present. Do not reintroduce alternative runtime architectures unless the user explicitly asks for a new product surface.
 
@@ -85,7 +85,7 @@ After setup, prefer simple commands like `ssh antirot`, `scp file antirot:/tmp/`
 - `apps/ios/project.yml`: XcodeGen spec for the iOS app.
 - `apps/android/`: Android project.
 - `apps/frontend/app/`: React/Next.js frontend lab.
-- `website/tester.html`: backend/frontend simulator.
+- `website/tester.html`: retired tester notice. Run `npm run frontend:dev` for the lab.
 
 ## MVP Scope
 

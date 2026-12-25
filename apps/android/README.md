@@ -2,6 +2,10 @@
 
 Antirot is the Android client for the Antirot coach. The app connects to the Antirot backend (`api.antirot.org`) for auth, alarms, speech, and coach intelligence.
 
+## Try a session
+
+Tell the coach what you plan to do and for how long. Check that the app shows a work session and schedules an alarm. When you finish, report your focused minutes in chat and check that the next action reflects the new state. The [quick actions](app/src/main/java/com/mehulhere/antirot/CoachQuickAction.java) depend on the current session.
+
 ## Setup
 
 Open `apps/android` in Android Studio.
@@ -46,16 +50,19 @@ gradle assembleDebug
 - Usage-access permission shortcut.
 - Last-30-minute usage summary using Android UsageStats.
 
-## Expected API
+## Backend requests
+
+The [backend guide](../backend/README.md) covers authentication and configuration. These are the main requests for a coaching session.
 
 ```text
-POST /devices/register
-GET /alarms/pending?deviceId=<id>
-POST /alarms/{id}/ack
-POST /alarms/{id}/snooze
-POST /alarms/{id}/clear
-POST /usage/recent
+POST /v1/devices/register
+POST /v1/auth/google
+GET  /v1/state
 POST /v1/chat
 POST /v1/speech/transcribe
-GET /v1/test/state?userId=<id>&deviceId=<id>
+GET  /v1/alarms/pending?deviceId=<id>&reconcile=true
+POST /v1/alarms/reconcile
+POST /v1/alarms/{id}/{action}
 ```
+
+Use the registered device ID for the pending request. For an alarm action, supply the alarm ID and the action selected on the device.

@@ -2,6 +2,10 @@
 
 Antirot is the iOS client for the Antirot coach. The app connects to the Antirot backend (`api.antirot.org`) for auth, alarms, speech, memory, and coach intelligence.
 
+## Try a session
+
+Choose one specific task and a duration in coach chat. Start the session, then use **Done** to report how much time you spent focused. During a session, **Extend** and **Break** send requests to the same coach. Check the [state actions](AntirotAlarm/Sources/StateActions.swift) for the messages behind each button.
+
 ## Setup
 
 This folder uses XcodeGen so the generated `.xcodeproj` does not need to be committed.
@@ -105,21 +109,23 @@ Voice provider defaults:
 
 Do not put provider API keys in the iOS bundle. Keep them on the backend and expose only authenticated Antirot speech endpoints to the app.
 
-## Expected API
+## Backend requests
 
-The Antirot server side should provide:
+The [backend guide](../backend/README.md) covers authentication and configuration. These are the main requests for a coaching session.
 
 ```text
-POST /devices/register
-GET /alarms/pending?deviceId=<id>
-POST /alarms/{id}/ack
-POST /alarms/{id}/snooze
-POST /alarms/{id}/clear
-POST /usage/recent
+POST /v1/devices/register
+POST /v1/auth/google
+GET  /v1/state
 POST /v1/chat
 POST /v1/speech/transcribe
 POST /v1/speech/synthesize
+GET  /v1/alarms/pending?deviceId=<id>&reconcile=true
+POST /v1/alarms/reconcile
+POST /v1/alarms/{id}/{action}
 ```
+
+Use the registered device ID for the pending request. For an alarm action, supply the alarm ID and the action selected on the device.
 
 The app works with local test alarms before the backend alarm API is reachable.
 
