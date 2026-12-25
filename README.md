@@ -23,6 +23,8 @@ The model proposes actions. The backend owns timers, work logs and alarms. If a 
 
 ## Repository guide
 
+[High-level design](docs/HLD.md) · [Low-level design](docs/LLD.md)
+
 - [Rust API](apps/backend/README.md) covers setup, storage, speech and device pairing.
 - [iOS](apps/ios/README.md) uses SwiftUI, AlarmKit and widgets.
 - [Android](apps/android/README.md) provides coach chat, voice input and local alarms.
