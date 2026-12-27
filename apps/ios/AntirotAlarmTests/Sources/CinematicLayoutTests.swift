@@ -1,4 +1,4 @@
-import CoreGraphics
+import SwiftUI
 import XCTest
 @testable import Antirot
 
@@ -12,11 +12,28 @@ final class CinematicLayoutTests: XCTestCase {
         XCTAssertFalse(AppBottomBarMetrics.usesFullScreenHitTestOverlay)
     }
 
-    func testEditorialSystemUsesApprovedInkPalette() {
-        XCTAssertEqual(AntirotEditorialPalette.inkRed, 8.0 / 255.0, accuracy: 0.001)
-        XCTAssertEqual(AntirotEditorialPalette.inkGreen, 8.0 / 255.0, accuracy: 0.001)
-        XCTAssertEqual(AntirotEditorialPalette.inkBlue, 7.0 / 255.0, accuracy: 0.001)
-        XCTAssertEqual(AntirotEditorialPalette.signalOrangeRed, 228.0 / 255.0, accuracy: 0.001)
+    func testCoachPaletteUsesInkAndCoolAccents() {
+        XCTAssertEqual(Color.arBg, Color(red: 16 / 255, green: 30 / 255, blue: 42 / 255))
+        XCTAssertEqual(Color.arAccent, Color(red: 136 / 255, green: 227 / 255, blue: 220 / 255))
+        XCTAssertEqual(Color.arWarning, Color(red: 154 / 255, green: 205 / 255, blue: 242 / 255))
+        XCTAssertNotEqual(Color.arWarning, Color.arDanger)
+    }
+
+    func testCoachControlsAndLabelsHaveReadableContrast() {
+        func luminance(_ color: Color) -> Double {
+            let rgb = color.resolve(in: EnvironmentValues())
+            return 0.2126 * Double(rgb.linearRed) + 0.7152 * Double(rgb.linearGreen) + 0.0722 * Double(rgb.linearBlue)
+        }
+
+        let pairs: [(light: Color, dark: Color)] = [
+            (.arAccent, .arDeepBg), (.arDanger, .arDeepBg),
+            (.arTextPrimary, .arPrimary), (.white, .arUrgentFill),
+            (.arTextMuted, .arElevated), (.arWarning, .arElevated), (.arDanger, .arElevated)
+        ]
+        for pair in pairs {
+            let contrast = (luminance(pair.light) + 0.05) / (luminance(pair.dark) + 0.05)
+            XCTAssertGreaterThanOrEqual(contrast, 4.5, "Low contrast for \(pair)")
+        }
     }
 
     func testEditorialSystemCapsActiveCornerRadius() {
@@ -29,12 +46,14 @@ final class CinematicLayoutTests: XCTestCase {
         XCTAssertEqual(AppScreen.allCases.map(\.title), ["Coach", "Tasks", "Stats", "Settings"])
     }
 
-    func testCoachStageSitsBelowHeaderBand() {
-        XCTAssertGreaterThanOrEqual(CoachStageLayoutMetrics.imageVerticalPositionFraction, 0.47)
-    }
-
-    func testCoachStageUsesEditorialGeneratedBackgroundAsset() {
-        XCTAssertEqual(CoachStageLayoutMetrics.backgroundAssetName, "AntirotCoachEditorial")
+    func testCoachSymbolFitsBetweenHeaderAndControls() {
+        for size in [CGSize(width: 280, height: 80), CGSize(width: 360, height: 400), .zero] {
+            let diameter = CoachStageLayoutMetrics.diameter(in: size)
+            XCTAssertLessThanOrEqual(diameter * 1.035, min(size.width, size.height))
+            if size.height > 0 {
+                XCTAssertGreaterThan(diameter, 0)
+            }
+        }
     }
 
     func testCoachHeaderDoesNotLeaveLargeTopGap() {

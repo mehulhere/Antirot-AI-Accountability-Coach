@@ -1,8 +1,11 @@
 <resources>
-    <style name="AntirotTheme" parent="android:style/Theme.Material.NoActionBar">
+    <style name="AntirotBaseTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:navigationBarColor">@color/antirot_background</item>
+        <item name="android:windowLightStatusBar">@bool/antirot_light_bars</item>
+        <item name="android:windowBackground">@color/antirot_background</item>
+        <item name="android:colorAccent">@color/antirot_accent</item>
+        <item name="android:navigationBarColor">#191722</item>
         <item name="android:statusBarColor">@color/antirot_background</item>
     </style>
+    <style name="AntirotTheme" parent="AntirotBaseTheme" />
 </resources>

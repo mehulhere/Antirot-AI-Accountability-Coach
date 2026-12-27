@@ -168,54 +168,6 @@ enum CoachStateActions {
                     )
                 ]
             )
-        case "unknown":
-            return Set(
-                primary: CoachStateButton(
-                    id: "reconnect",
-                    title: "Refresh",
-                    systemImage: "arrow.clockwise",
-                    message: "Reconnect and resync my current state."
-                ),
-                secondary: [
-                    CoachStateButton(
-                        id: "start",
-                        title: "Start",
-                        systemImage: "play.fill",
-                        message: "I am ready to work. Start the task we just picked.",
-                        triggersConfetti: true
-                    ),
-                    CoachStateButton(
-                        id: "checkin",
-                        title: "Check In",
-                        systemImage: "message",
-                        message: "Quick check-in. Ask what I am doing and redirect me."
-                    )
-                ]
-            )
-        case "offline":
-            return Set(
-                primary: CoachStateButton(
-                    id: "reconnect",
-                    title: "Refresh",
-                    systemImage: "arrow.clockwise",
-                    message: "Reconnect and resync my current state."
-                ),
-                secondary: [
-                    CoachStateButton(
-                        id: "start",
-                        title: "Start",
-                        systemImage: "play.fill",
-                        message: "I am ready to work. Start the task we just picked.",
-                        triggersConfetti: true
-                    ),
-                    CoachStateButton(
-                        id: "checkin",
-                        title: "Check In",
-                        systemImage: "message",
-                        message: "Quick check-in. Ask what I am doing and redirect me."
-                    )
-                ]
-            )
         default:
             return Set(
                 primary: CoachStateButton(

@@ -8,7 +8,7 @@ struct AlarmsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            CinematicKicker(title: "Alarms", icon: "bell", tint: .arAmber)
+            CinematicKicker(title: "Alarms", icon: "bell", tint: .arSky)
 
             // Upcoming alarms
             if alarmCenter.scheduledAlarms.isEmpty {

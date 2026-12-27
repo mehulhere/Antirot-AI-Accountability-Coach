@@ -160,7 +160,7 @@ struct StatsView: View {
         HStack(spacing: 0) {
             reportMetric(value: period.sessionsCompleted, label: "Check-ins")
             Rectangle().fill(Color.arBorder).frame(width: 1, height: 54)
-            reportMetric(value: period.tasksDone, label: "Completed")
+            reportMetric(value: period.tasksDone, label: "Tasks worked")
         }
         .padding(.vertical, 14)
         .overlay(alignment: .top) { Rectangle().fill(Color.arBorder).frame(height: 1) }
@@ -188,7 +188,7 @@ struct StatsView: View {
             StatsCompositionRow(
                 label: "Unproductive desk",
                 minutes: period.unproductiveDeskMinutes,
-                tint: .arAmber
+                tint: .arSky
             )
         ]
         let total = max(rows.map(\.minutes).reduce(0, +), 1)

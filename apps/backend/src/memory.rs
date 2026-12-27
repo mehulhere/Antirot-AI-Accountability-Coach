@@ -519,6 +519,7 @@ pub async fn restore_memory_snapshot(
     restore_runtime_state: bool,
 ) -> AppResult<MemorySnapshotRestoreOutcome> {
     let transaction = client.transaction().await?;
+    crate::db::lock_account(&transaction, user_id).await?;
     let row = transaction
         .query_opt(
             "
@@ -1486,9 +1487,19 @@ fn deterministic_daily_summary(
     sleep: &str,
     routine: &str,
 ) -> String {
-    let sessions_started = work_log.matches("session_start:").count();
-    let sessions_ended = work_log.matches("session_end:").count();
-    let breaks_started = work_log.matches("break_start:").count();
+    let event_count = |prefix: &str| {
+        work_log
+            .lines()
+            .filter(|line| {
+                line.trim_start()
+                    .trim_start_matches("- ")
+                    .starts_with(prefix)
+            })
+            .count()
+    };
+    let sessions_started = event_count("session_start:");
+    let sessions_ended = event_count("session_end:");
+    let breaks_started = event_count("break_start:");
     let latest_work =
         find_last_matching_line(work_log, &["session_end", "session_start", "break_start"])
             .unwrap_or("No work events logged.");

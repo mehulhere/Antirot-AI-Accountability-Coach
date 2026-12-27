@@ -2,6 +2,40 @@ import XCTest
 @testable import Antirot
 
 final class APIClientTests: XCTestCase {
+    func testUnconfirmedAlarmCancellationSurvivesRestartAndStaysDeviceScoped() throws {
+        let suite = "alarm-tests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = PendingAlarmAdapters(deviceId: "one", defaults: defaults)
+        first.record("notification:lost", for: "old")
+        first.record("alarmkit:other", for: "new")
+        let restarted = PendingAlarmAdapters(deviceId: "one", defaults: defaults)
+        let cancelled = AlarmCancellationTombstone(seriesId: "old", localAlarmIds: ["notification:confirmed"])
+        XCTAssertEqual(restarted.cancellationIds(for: cancelled), ["notification:lost", "notification:confirmed"])
+        let other = PendingAlarmAdapters(deviceId: "two", defaults: defaults)
+        XCTAssertEqual(other.cancellationIds(for: cancelled), ["notification:confirmed"])
+        restarted.remove(restarted.cancellationIds(for: cancelled))
+        XCTAssertEqual(first.cancellationIds(for: cancelled), ["notification:confirmed"])
+        XCTAssertEqual(first.cancellationIds(for: .init(seriesId: "new", localAlarmIds: [])), ["alarmkit:other"])
+    }
+
+    @MainActor
+    func testConcurrentPollsFinishInOrderAcrossSuspensions() async {
+        let queue = AlarmPollQueue()
+        var events: [String] = []
+        let first = Task {
+            await queue.run {
+                events.append("lease")
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                events.append("schedule")
+            }
+        }
+        while events.isEmpty { await Task.yield() }
+        await queue.run { events.append("cancel") }
+        await first.value
+        XCTAssertEqual(events, ["lease", "schedule", "cancel"])
+    }
+
     func testEndpointURLJoinsLeadingSlashPath() throws {
         let url = try APIClient.endpointURL(
             baseURL: URL(string: "https://api.antirot.org")!,

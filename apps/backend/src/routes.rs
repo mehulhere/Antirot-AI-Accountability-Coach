@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
 
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue};
@@ -11,7 +13,6 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, SecondsFormat, Utc};
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_postgres::Row;
@@ -20,9 +21,9 @@ use uuid::Uuid;
 
 use crate::alarm::{persist_alarm, AlarmWrite};
 use crate::auth::{
-    expired_session_cookie_header, get_user_id_from_auth, is_legacy_device_bootstrap,
-    issue_session_jwt, require_admin_auth, require_device_auth_for, session_cookie_header,
-    token_hash, validated_session_from_headers, SESSION_DAYS,
+    constant_time_eq, expired_session_cookie_header, get_user_id_from_auth,
+    is_legacy_device_bootstrap, issue_session_jwt, require_admin_auth, require_device_auth_for,
+    session_cookie_header, token_hash, validated_session_from_headers, SESSION_DAYS,
 };
 use crate::error::{AppError, AppResult};
 use crate::llm::{
@@ -73,6 +74,8 @@ struct PendingQuery {
     device_id: String,
     limit: Option<i64>,
     reconcile: Option<bool>,
+    preview: Option<bool>,
+    cancellations_only: Option<bool>,
 }
 
 pub fn router() -> Router<AppState> {
@@ -907,7 +910,9 @@ async fn create_alarm(
             request.device_id
         )));
     };
-    let device_user_id: Option<String> = device.get("user_id");
+    if let Some(owner) = device.get::<_, Option<String>>("user_id") {
+        crate::db::lock_account(&*transaction, &owner).await?;
+    }
 
     let row = persist_alarm(
         &*transaction,
@@ -928,7 +933,6 @@ async fn create_alarm(
     )
     .await?;
     transaction.commit().await?;
-    let _ = device_user_id;
 
     info!(alarm_id = %id, device_id = %request.device_id, "queued alarm");
     Ok(Json(CreateAlarmResponse {
@@ -1014,16 +1018,38 @@ async fn pending_alarms(
     validate_non_empty("deviceId", &query.device_id)?;
     require_device_auth_for(&headers, &state.config, &state.pool, &query.device_id).await?;
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    // The Lab and reboot recovery need a snapshot, not an alarm delivery lease.
+    if query.preview.unwrap_or(false) {
+        let client = state.pool.get().await?;
+        let rows = client.query(
+            "SELECT id, kind, series_id, generation, NULL::text AS delivery_token, severity,
+                    title, message, fire_at, hidden_buffer_applied, requires_acknowledgement, expires_at
+             FROM alarms WHERE device_id = $1 AND status IN ('pending', 'leased', 'scheduled')
+             AND (expires_at IS NULL OR expires_at > now())
+             ORDER BY fire_at, id LIMIT $2",
+            &[&query.device_id, &limit],
+        ).await?;
+        return Ok(Json(json!(rows
+            .iter()
+            .map(alarm_from_row)
+            .collect::<Vec<_>>())));
+    }
     let mut client = state.pool.get().await?;
     let transaction = client.transaction().await?;
     let delivery_token = Uuid::new_v4().to_string();
 
-    let rows = transaction
-        .query(
-            lease_pending_alarms_query(),
-            &[&query.device_id, &limit, &delivery_token],
-        )
-        .await?;
+    // A device without scheduling permission can still clear old alarms. Leasing
+    // new jobs here would hide them for ten minutes after permission is granted.
+    let rows = if query.cancellations_only.unwrap_or(false) {
+        Vec::new()
+    } else {
+        transaction
+            .query(
+                lease_pending_alarms_query(),
+                &[&query.device_id, &limit, &delivery_token],
+            )
+            .await?
+    };
     transaction
         .execute(
             "UPDATE alarms SET cancellation_confirmed_at=now(), updated_at=now()
@@ -1085,6 +1111,23 @@ async fn pending_alarms(
     }
 }
 
+// Snooze updates both alarm rows and the runtime generation. Take the same
+// account lock as session tools first to prevent an inverted lock order.
+async fn lock_alarm_owner(
+    transaction: &tokio_postgres::Transaction<'_>,
+    device_id: &str,
+) -> AppResult<()> {
+    transaction
+        .query_opt(
+            "SELECT id FROM users WHERE id = (SELECT user_id FROM devices WHERE device_id = $1)
+             FOR NO KEY UPDATE",
+            &[&device_id],
+        )
+        .await?;
+    // A legacy device without an account can only have device-specific alarms.
+    Ok(())
+}
+
 async fn reconcile_alarms(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1101,6 +1144,7 @@ async fn reconcile_alarms(
     require_device_auth_for(&headers, &state.config, &state.pool, &request.device_id).await?;
     let mut client = state.pool.get().await?;
     let transaction = client.transaction().await?;
+    lock_alarm_owner(&transaction, &request.device_id).await?;
     let mut scheduled_count = 0_i64;
     for confirmation in &request.scheduled {
         validate_non_empty("alarmId", &confirmation.alarm_id)?;
@@ -1155,6 +1199,7 @@ async fn record_alarm_action(
     let action = normalize_action(&path_action, &request.action)?;
     let mut client = state.pool.get().await?;
     let transaction = client.transaction().await?;
+    lock_alarm_owner(&transaction, &request.device_id).await?;
 
     let alarm_row = transaction
         .query_opt(
@@ -1516,7 +1561,7 @@ async fn verify_google_id_token(
 
     if !allowed_client_ids
         .iter()
-        .any(|client_id| constant_time_string_eq(client_id, &token_info.aud))
+        .any(|client_id| constant_time_eq(client_id, &token_info.aud))
     {
         return Err(AppError::Unauthorized);
     }
@@ -1543,19 +1588,6 @@ fn google_email_verified(value: Option<&serde_json::Value>) -> bool {
         Some(serde_json::Value::String(verified)) => verified == "true",
         _ => false,
     }
-}
-
-fn constant_time_string_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let max_len = left.len().max(right.len());
-    let mut diff = left.len() ^ right.len();
-    for index in 0..max_len {
-        let a = *left.get(index).unwrap_or(&0);
-        let b = *right.get(index).unwrap_or(&0);
-        diff |= (a ^ b) as usize;
-    }
-    diff == 0
 }
 
 #[derive(Debug, Deserialize)]
@@ -1621,17 +1653,7 @@ async fn get_subscription(
         )
         .await?;
 
-    let Some(row) = row else {
-        return Err(AppError::NotFound);
-    };
-
-    Ok(Json(SubscriptionResponse {
-        ok: true,
-        tier: row.get("subscription_tier"),
-        status: row.get("subscription_status"),
-        byok_provider: row.get("byok_provider"),
-        active_until: row.get("subscription_active_until"),
-    }))
+    subscription_response(row)
 }
 
 async fn update_subscription(
@@ -1684,10 +1706,11 @@ async fn update_subscription(
             ],
         )
         .await?;
-    let Some(row) = row else {
-        return Err(AppError::NotFound);
-    };
+    subscription_response(row)
+}
 
+fn subscription_response(row: Option<Row>) -> AppResult<Json<SubscriptionResponse>> {
+    let row = row.ok_or(AppError::NotFound)?;
     Ok(Json(SubscriptionResponse {
         ok: true,
         tier: row.get("subscription_tier"),
@@ -2034,7 +2057,7 @@ async fn get_stats(
         week: week_stats,
         month: month_stats,
         checked_tasks_total,
-        note: "Stats are derived from work logs. Idle time is estimated from gaps between logged sessions and the current idle runtime state.".to_string(),
+        note: "Tasks worked counts distinct titles with a finished session. Idle time estimates exclude logged breaks.".to_string(),
     }))
 }
 
@@ -2144,7 +2167,7 @@ async fn transcribe_speech(
             ));
         }
 
-        uploaded_file = Some((file_name, content_type, bytes.to_vec()));
+        uploaded_file = Some((file_name, content_type, bytes));
         break;
     }
 
@@ -2367,7 +2390,7 @@ async fn transcribe_smallest_prerecorded(
     base_url: &str,
     api_key: &str,
     content_type: String,
-    bytes: Vec<u8>,
+    bytes: Bytes,
 ) -> AppResult<String> {
     let url = smallest_prerecorded_stt_url(base_url);
     let http_client = reqwest::Client::builder()
@@ -2424,15 +2447,13 @@ fn smallest_prerecorded_stt_url(base_url: &str) -> String {
     format!("{base_url}{separator}model=pulse&language=en")
 }
 
-async fn collect_inworld_streamed_audio(response: reqwest::Response) -> AppResult<Vec<u8>> {
-    let mut stream = response.bytes_stream();
+async fn collect_inworld_streamed_audio(mut response: reqwest::Response) -> AppResult<Vec<u8>> {
     let mut pending = String::new();
     let mut audio = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| {
-            warn!(error = %err, "🔴 FALLBACK: Inworld stream read failed - Reason: provider audio stream could not be read - Impact: coach reply remains readable text-only and speech can be retried");
-            AppError::BadRequest("Inworld speech synthesis stream could not be read".to_string())
-        })?;
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        warn!(error = %err, "🔴 FALLBACK: Inworld stream read failed - Reason: provider audio stream could not be read - Impact: coach reply remains readable text-only and speech can be retried");
+        AppError::BadRequest("Inworld speech synthesis stream could not be read".to_string())
+    })? {
         if chunk.len() > MAX_INWORLD_STREAM_BUFFER_BYTES.saturating_sub(pending.len()) {
             warn!(
                 "🔴 FALLBACK: Inworld stream frame too large - Reason: provider stream exceeded the bounded parser buffer - Impact: coach reply remains readable text-only and speech can be retried"
@@ -2582,14 +2603,6 @@ struct TestAlarmWakeSeedRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TestStateRow {
-    state: String,
-    source_tool: Option<String>,
-    metadata: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct TestAlarmCount {
     kind: String,
     severity: String,
@@ -2602,7 +2615,7 @@ struct TestStateResponse {
     ok: bool,
     user_id: String,
     device_id: String,
-    runtime_state: Option<TestStateRow>,
+    runtime_state: Option<RuntimeStateResponsePayload>,
     alarm_counts: Vec<TestAlarmCount>,
     alarm_wake_outbox_count: i64,
     alarm_wake_pending_count: i64,
@@ -2637,7 +2650,7 @@ struct AdminContextResponse {
     ok: bool,
     user_id: String,
     report: crate::prompt::PromptBuildReport,
-    runtime_state: Option<TestStateRow>,
+    runtime_state: Option<RuntimeStateResponsePayload>,
     sleep_metrics: crate::memory::SleepMetricsReport,
 }
 
@@ -2917,7 +2930,7 @@ async fn admin_context(
     let report =
         build_context_report(&state.pool, &state.config, &user_id, &provider, &model).await?;
     let client = state.pool.get().await?;
-    let runtime_state = runtime_state_row(&client, &user_id).await?;
+    let runtime_state = runtime_state_response_payload(&client, &user_id).await?;
     let sleep_metrics = sleep_metrics_report(&**client, &user_id).await?;
 
     Ok(Json(AdminContextResponse {
@@ -2985,7 +2998,7 @@ async fn test_snapshot(
     user_id: &str,
     device_id: &str,
 ) -> AppResult<TestStateResponse> {
-    let runtime_state = runtime_state_row(client, user_id).await?;
+    let runtime_state = runtime_state_response_payload(client, user_id).await?;
 
     let alarm_rows = client
         .query(
@@ -3063,27 +3076,6 @@ async fn test_snapshot(
     })
 }
 
-async fn runtime_state_row(
-    client: &tokio_postgres::Client,
-    user_id: &str,
-) -> AppResult<Option<TestStateRow>> {
-    Ok(client
-        .query_opt(
-            "
-            SELECT state, source_tool, metadata::TEXT AS metadata
-            FROM user_runtime_states
-            WHERE user_id = $1
-            ",
-            &[&user_id],
-        )
-        .await?
-        .map(|row| TestStateRow {
-            state: row.get("state"),
-            source_tool: row.get("source_tool"),
-            metadata: row.get("metadata"),
-        }))
-}
-
 async fn runtime_state_response_payload(
     client: &tokio_postgres::Client,
     user_id: &str,
@@ -3110,7 +3102,8 @@ struct DayStats {
     date: NaiveDate,
     work_minutes: i64,
     idle_minutes: i64,
-    unproductive_desk_minutes: i64,
+    unproductive_hundredths: i64,
+    worked_tasks: HashSet<String>,
     sessions_completed: i64,
     session_starts: Vec<DateTime<Utc>>,
     session_ends: Vec<DateTime<Utc>>,
@@ -3126,34 +3119,65 @@ fn parse_day_log(date: NaiveDate, content: &str) -> DayStats {
         date,
         work_minutes: 0,
         idle_minutes: 0,
-        unproductive_desk_minutes: 0,
+        unproductive_hundredths: 0,
+        worked_tasks: HashSet::new(),
         sessions_completed: 0,
         session_starts: Vec::new(),
         session_ends: Vec::new(),
     };
 
+    let normalized_title = |title: &str| {
+        let title = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        (!title.is_empty()).then_some(title)
+    };
+    let mut task = None;
+    let mut breaks = Vec::new();
     for line in content.lines() {
-        if line.contains("session_start:") {
+        let event = line.trim_start().trim_start_matches("- ");
+        if let Some(start) = event.strip_prefix("session_start:") {
+            task = start
+                .rsplit_once(" (estimated ")
+                .and_then(|(title, _)| normalized_title(title));
             if let Some(at) = parse_timestamp_after_at(line) {
                 stats.session_starts.push(at);
             }
-        } else if line.contains("session_end:") {
+        } else if let Some(end) = event.strip_prefix("session_end:") {
             let actual = parse_number_before(line, " actual mins").unwrap_or(0);
             let productivity = parse_number_after(line, "productivity level ")
                 .unwrap_or(100)
                 .clamp(0, 100);
             stats.work_minutes += actual;
-            stats.unproductive_desk_minutes += actual * (100 - productivity) / 100;
+            stats.unproductive_hundredths += actual * (100 - productivity);
+            let recorded_title = end
+                .split_once("% task: ")
+                .and_then(|(_, rest)| rest.rsplit_once(" at "))
+                .and_then(|(title, _)| normalized_title(title));
+            if let Some(title) = recorded_title.or(task.take()) {
+                stats.worked_tasks.insert(title);
+            }
             stats.sessions_completed += 1;
             if let Some(at) = parse_timestamp_after_at(line) {
                 stats.session_ends.push(at);
+            }
+        } else if event.starts_with("break_start:") {
+            if let (Some(at), Some(minutes)) = (
+                parse_timestamp_after_at(line),
+                parse_number_before(line, " mins at "),
+            ) {
+                breaks.push((at, at + Duration::minutes(minutes.clamp(0, 1440))));
             }
         }
     }
 
     stats.session_starts.sort();
     stats.session_ends.sort();
-    stats.idle_minutes += idle_gaps_between_sessions(&stats.session_starts, &stats.session_ends);
+    breaks.sort();
+    stats.idle_minutes +=
+        idle_gaps_between_sessions(&stats.session_starts, &stats.session_ends, &breaks);
     stats
 }
 
@@ -3165,7 +3189,8 @@ fn aggregate_stats(
 ) -> StatsPeriodResponse {
     let mut work_minutes = 0;
     let mut idle_minutes = 0;
-    let mut unproductive_desk_minutes = 0;
+    let mut unproductive_hundredths = 0;
+    let mut worked_tasks = HashSet::new();
     let mut sessions_completed = 0;
     for log in logs {
         if log.date < start || log.date > end {
@@ -3173,7 +3198,8 @@ fn aggregate_stats(
         }
         work_minutes += log.work_minutes;
         idle_minutes += log.idle_minutes;
-        unproductive_desk_minutes += log.unproductive_desk_minutes;
+        unproductive_hundredths += log.unproductive_hundredths;
+        worked_tasks.extend(log.worked_tasks.iter());
         sessions_completed += log.sessions_completed;
     }
 
@@ -3181,20 +3207,38 @@ fn aggregate_stats(
         label: label.to_string(),
         work_minutes,
         idle_minutes,
-        unproductive_desk_minutes,
+        unproductive_desk_minutes: (unproductive_hundredths + 50) / 100,
         sessions_completed,
-        tasks_done: sessions_completed,
+        tasks_done: worked_tasks.len() as i64,
     }
 }
 
-fn idle_gaps_between_sessions(starts: &[DateTime<Utc>], ends: &[DateTime<Utc>]) -> i64 {
-    let mut idle = 0;
+fn idle_gaps_between_sessions(
+    starts: &[DateTime<Utc>],
+    ends: &[DateTime<Utc>],
+    breaks: &[(DateTime<Utc>, DateTime<Utc>)],
+) -> i64 {
+    let mut idle = Duration::zero();
     for end in ends {
-        if let Some(next_start) = starts.iter().find(|start| *start > end) {
-            idle += (*next_start - *end).num_minutes().clamp(0, 24 * 60);
+        if let Some(&next) = starts.iter().find(|start| *start > end) {
+            // Clip planned breaks to this gap and count overlapping breaks only once.
+            let mut cursor = *end;
+            for &(from, until) in breaks {
+                if from >= next {
+                    break;
+                }
+                if until <= cursor {
+                    continue;
+                }
+                if from > cursor {
+                    idle += from - cursor;
+                }
+                cursor = until.min(next);
+            }
+            idle += next - cursor;
         }
     }
-    idle
+    idle.num_minutes()
 }
 
 fn count_checked_tasks(content: &str) -> i64 {
@@ -3202,7 +3246,10 @@ fn count_checked_tasks(content: &str) -> i64 {
         .lines()
         .filter(|line| {
             let trimmed = line.trim_start();
-            trimmed.starts_with("- [x]") || trimmed.starts_with("- [X]")
+            trimmed.strip_prefix(['-', '*']).is_some_and(|rest| {
+                let marker = rest.trim_start();
+                marker.starts_with("[x]") || marker.starts_with("[X]")
+            })
         })
         .count() as i64
 }
@@ -3254,14 +3301,17 @@ async fn cancel_alarms_by_kind(
     validate_non_empty("deviceId", &request.device_id)?;
     validate_non_empty("kind", &request.kind)?;
 
-    let client = state.pool.get().await?;
-    let count = client
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    lock_alarm_owner(&transaction, &request.device_id).await?;
+    let count = transaction
         .execute(
             cancel_alarm_generations_by_kind_query(),
             &[&request.device_id, &request.kind],
         )
         .await? as i64;
 
+    transaction.commit().await?;
     Ok(Json(CancelAlarmsResponse { ok: true, count }))
 }
 
@@ -3366,6 +3416,23 @@ mod tests {
         assert!(query.contains("generation"), "{query}");
         assert!(query.contains("status = 'cancelled'"), "{query}");
         assert!(!query.contains("kind ="), "{query}");
+    }
+
+    #[test]
+    fn ended_work_has_a_title_even_when_the_start_was_on_another_local_day() {
+        let date = NaiveDate::from_ymd_opt(2026, 7, 6).unwrap();
+        let log = "Notes on session_end: are not a session.
+- session_end: 10 actual mins, productivity level 80% task: Review at home at 2026-07-06T00:10:00Z
+- session_start: Write   tests (estimated 20 mins) at 2026-07-06T00:15:00Z
+- session_end: 15 actual mins, productivity level 100% at 2026-07-06T00:30:00Z";
+        let stats = parse_day_log(date, log);
+        assert_eq!(
+            stats.worked_tasks,
+            HashSet::from(["review at home".to_string(), "write tests".to_string()])
+        );
+        assert_eq!(stats.sessions_completed, 2);
+        assert_eq!(stats.work_minutes, 25);
+        assert_eq!(stats.idle_minutes, 5);
     }
 
     #[test]
@@ -3480,6 +3547,22 @@ mod tests {
     }
 
     #[test]
+    fn stats_keep_distinct_tasks_fractional_minutes_and_planned_breaks() {
+        let date = NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
+        let log = "- session_start: Draft PR (estimated 15 mins) at 2026-07-05T08:00:00Z
+- session_end: 1 actual mins, productivity level 50% at 2026-07-05T08:01:00Z
+- break_start: 30 mins at 2026-07-05T08:02:00Z
+- session_start: draft   PR (estimated 15 mins) at 2026-07-05T08:35:00Z
+- session_end: 1 actual mins, productivity level 50% at 2026-07-05T08:36:00Z";
+        let period = aggregate_stats("Today", &[parse_day_log(date, log)], date, date);
+        assert_eq!(period.sessions_completed, 2);
+        assert_eq!(period.tasks_done, 1);
+        assert_eq!(period.idle_minutes, 4);
+        assert_eq!(period.unproductive_desk_minutes, 1);
+        assert_eq!(count_checked_tasks("* [x] A\n- [X] B\n* [ ] C"), 2);
+    }
+
+    #[test]
     fn parse_day_log_sums_work_idle_and_unproductive_minutes() {
         let date = NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
         let log = "\
@@ -3493,9 +3576,21 @@ mod tests {
         let parsed = parse_day_log(date, log);
 
         assert_eq!(parsed.work_minutes, 30);
-        assert_eq!(parsed.unproductive_desk_minutes, 5);
+        assert_eq!(parsed.unproductive_hundredths, 500);
         assert_eq!(parsed.idle_minutes, 30);
         assert_eq!(parsed.sessions_completed, 2);
+    }
+
+    #[tokio::test]
+    async fn inworld_audio_stream_preserves_frame_order() {
+        let response = axum::http::Response::new(
+            r#"{"result":{"audioContent":"AQI="}}
+               {"audioContent":"AwQ="}"#,
+        );
+        let audio = collect_inworld_streamed_audio(response.into())
+            .await
+            .unwrap();
+        assert_eq!(audio, [1, 2, 3, 4]);
     }
 
     #[test]

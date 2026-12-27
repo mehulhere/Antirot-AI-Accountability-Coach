@@ -16,17 +16,17 @@ struct LoginView: View {
                 Spacer()
 
                 VStack(alignment: .leading, spacing: 18) {
-                    Text("ANTIROT / OPERATING SYSTEM")
+                    Text("ANTIROT")
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                         .tracking(1.4)
                         .foregroundStyle(.arAccent)
 
-                    Text("Stop negotiating\nwith yourself.")
+                    Text("Let’s start small.")
                         .font(.system(.largeTitle, design: .serif, weight: .semibold))
                         .foregroundStyle(.arTextPrimary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Text("Behavioral operating system")
+                    Text("Pick a task, set a timer and check in with your coach.")
                         .font(.subheadline)
                         .foregroundStyle(.arTextSecondary)
 
@@ -42,7 +42,7 @@ struct LoginView: View {
                     if !alarmCenter.lastMessage.isEmpty {
                         Text(alarmCenter.lastMessage)
                             .font(.footnote)
-                            .foregroundStyle(.arTextSecondary)
+                            .foregroundStyle(alarmCenter.lastErrorDetails == nil ? .arTextSecondary : .arDanger)
                             .multilineTextAlignment(.center)
                             .transition(.opacity)
                     }

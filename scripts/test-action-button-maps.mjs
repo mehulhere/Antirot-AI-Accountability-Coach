@@ -9,39 +9,21 @@ const files = {
 
 const expectations = [
     [
-        "web quick action states",
-        files.web.includes(`const quickMessagesByState: Record<RuntimeStateName, string[]> = {
-    onboarding: [],
-    idle: ["ready-work"],
-    working: ["done"],
-    break: [],
-    sleeping: [],
-    vacation: [],
-    unknown: []
-};`)
-    ],
-    [
-        "web direct action states",
-        files.web.includes(`const actionsByState: Record<RuntimeStateName, string[]> = {
-    onboarding: [],
-    idle: ["start-work"],
-    working: ["done"],
-    break: [],
-    sleeping: [],
-    vacation: [],
-    unknown: []
-};`)
+        "web session action states",
+        files.web.includes(`const sessionActions: Partial<Record<RuntimeStateName, SessionAction>> = {
+    idle: {
+        label: "Start Work",`) &&
+            files.web.includes(`    working: {
+        label: "Done",`) &&
+            files.web.includes("const sessionAction = sessionActions[stateName];")
     ],
     [
         "ios coach quick action states",
-        files.iosModels.includes(`case "onboarding":
-            ids = []
-        case "idle":
-            ids = ["start_working"]
-        case "working":
-            ids = ["done"]
-        case "break", "sleeping", "vacation", "unknown":
-            ids = []`)
+        files.iosModels.includes(`switch runtimeState.lowercased() {
+        case "idle": return [start]
+        case "working": return [done]
+        default: return []
+        }`)
     ],
     [
         "ios plan state actions",
@@ -52,17 +34,14 @@ const expectations = [
     ],
     [
         "android coach quick action states",
-        files.android.includes(`case "onboarding":
-                ids = new String[] {};
-                break;
+        files.android.includes(`switch (state) {
             case "idle":
-                ids = new String[] {"start_working"};
-                break;
+                return Collections.singletonList(START);
             case "working":
-                ids = new String[] {"done"};
-                break;
+                return Collections.singletonList(DONE);
             default:
-                ids = new String[] {};`)
+                return Collections.emptyList();
+        }`)
     ]
 ];
 

@@ -7,19 +7,22 @@ public struct CurrentTaskSnapshot: Codable, Equatable {
     public var mode: String
     public var updatedAt: Date
     public var dueAt: Date?
+    public var seriesId: String?
 
     public init(
         title: String,
         subtitle: String,
         mode: String,
         updatedAt: Date = Date(),
-        dueAt: Date? = nil
+        dueAt: Date? = nil,
+        seriesId: String? = nil
     ) {
         self.title = title
         self.subtitle = subtitle
         self.mode = mode
         self.updatedAt = updatedAt
         self.dueAt = dueAt
+        self.seriesId = seriesId
     }
 
     public static let empty = CurrentTaskSnapshot(
@@ -56,6 +59,14 @@ public enum SharedTaskStore {
             WidgetCenter.shared.reloadTimelines(ofKind: "AntirotCurrentTaskWidget")
         }
         return true
+    }
+
+    public static func clearCancelledSeries(_ seriesIds: [String]) {
+        guard !seriesIds.isEmpty else { return }
+        let snapshot = read()
+        if snapshot.seriesId.map({ seriesIds.contains($0) }) ?? (snapshot.mode != "idle") {
+            _ = write(.empty)
+        }
     }
 
     public static func canAccessAppGroup() -> Bool {

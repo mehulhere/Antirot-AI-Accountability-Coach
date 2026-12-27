@@ -362,8 +362,14 @@ fn decode_tool_input(name: &str, args: &str) -> Result<ToolInput, String> {
             Ok(ToolInput::PatchFile(input))
         }
         "start_session" => {
-            let input: StartSessionInput = parse_tool_args(name, args)?;
+            let mut input: StartSessionInput = parse_tool_args(name, args)?;
             validate_text("task_id", &input.task_id, MAX_TOOL_TEXT_CHARS)?;
+            // Titles occupy one line in the work log, even when pasted from multiple lines.
+            input.task_id = input
+                .task_id
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             validate_range("estimated_minutes", input.estimated_minutes, 1, 1_440)?;
             Ok(ToolInput::StartSession(input))
         }
@@ -2464,7 +2470,7 @@ pub(crate) async fn apply_runtime_event<C>(
     user_id: &str,
     state: &str,
     source_tool: &str,
-    metadata: Value,
+    mut metadata: Value,
 ) -> Result<String, String>
 where
     C: GenericClient + Sync,
@@ -2492,6 +2498,10 @@ where
     let alarms_created = match state {
         "working" => {
             let minutes = metadata["estimated_minutes"].as_i64().unwrap_or(30).max(1);
+            let deadline = metadata["ends_at"].as_str()
+                .and_then(|date| date.parse::<DateTime<Utc>>().ok())
+                .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(minutes));
+            metadata["ends_at"] = json!(deadline);
             match schedule_alarm_series(
                 client,
                 user_id,
@@ -2500,7 +2510,7 @@ where
                     series_id: series_id.as_deref().expect("working has an alarm series"),
                     generation,
                     id_prefix: "alarm_session",
-                    start_delay_minutes: minutes,
+                    first_fire_at: deadline,
                     window_minutes: 300,
                     normal_title: "Work Session Finished",
                     loud_title: "WORK SESSION ESCALATION",
@@ -2528,7 +2538,7 @@ where
                     series_id: series_id.as_deref().expect("break has an alarm series"),
                     generation,
                     id_prefix: "alarm_break",
-                    start_delay_minutes: minutes,
+                    first_fire_at: Utc::now() + chrono::Duration::minutes(minutes),
                     window_minutes: 300,
                     normal_title: "Break Finished",
                     loud_title: "BREAK OVER ESCALATION",
@@ -2549,7 +2559,7 @@ where
                     series_id: series_id.as_deref().expect("sleeping has an alarm series"),
                     generation,
                     id_prefix: "alarm_wake",
-                    start_delay_minutes: minutes,
+                    first_fire_at: Utc::now() + chrono::Duration::minutes(minutes),
                     window_minutes: 300,
                     normal_title: "Wake Up Alarm",
                     loud_title: "WAKE UP ESCALATION",
@@ -2576,7 +2586,7 @@ where
                     series_id: series_id.as_deref().expect("idle has an alarm series"),
                     generation,
                     id_prefix: "alarm_idle",
-                    start_delay_minutes: 5,
+                    first_fire_at: Utc::now() + chrono::Duration::minutes(5),
                     window_minutes: 300,
                     normal_title: "Idle Check-In",
                     loud_title: "IDLE ESCALATION",
@@ -2629,7 +2639,7 @@ struct AlarmSeriesSpec<'a> {
     series_id: &'a str,
     generation: i64,
     id_prefix: &'a str,
-    start_delay_minutes: i64,
+    first_fire_at: DateTime<Utc>,
     window_minutes: i64,
     normal_title: &'a str,
     loud_title: &'a str,
@@ -2662,7 +2672,7 @@ where
                 severity,
                 Uuid::new_v4().simple()
             );
-            let fire_at = Utc::now() + chrono::Duration::minutes(spec.start_delay_minutes + offset);
+            let fire_at = spec.first_fire_at + chrono::Duration::minutes(offset);
             let expires_at = fire_at + chrono::Duration::hours(2);
             let title = if severity == "loud" {
                 spec.loud_title
@@ -2952,6 +2962,21 @@ fn active_sleep_target(ledger: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>
     (start <= now && target > now).then_some(target)
 }
 
+// The caller's transaction holds this lock through both the work log and alarm changes.
+async fn active_work<C: GenericClient + Sync>(
+    client: &C,
+    user_id: &str,
+) -> Result<(DateTime<Utc>, Value), ToolOutcome> {
+    let row = client.query_opt(
+        "SELECT entered_at, metadata::text FROM user_runtime_states WHERE user_id = $1 AND state = 'working' FOR UPDATE",
+        &[&user_id],
+    ).await.map_err(|error| ToolOutcome::failure(error.to_string()))?
+        .ok_or_else(|| ToolOutcome::failure("There is no active work session."))?;
+    let metadata = serde_json::from_str(&row.get::<_, String>(1))
+        .map_err(|error| ToolOutcome::failure(error.to_string()))?;
+    Ok((row.get(0), metadata))
+}
+
 async fn execute_decoded_tool<C>(
     client: &C,
     config: &Config,
@@ -2962,6 +2987,30 @@ async fn execute_decoded_tool<C>(
 where
     C: GenericClient + Sync,
 {
+    // Every mutating tool runs in a transaction. Serialize before reading the ledger
+    // or locking runtime/alarms, including the first transition without a runtime row.
+    if let Err(error) = crate::db::lock_account(client, user_id).await {
+        return ToolOutcome::failure(error.to_string());
+    }
+    if matches!(
+        name,
+        "start_session" | "log_wake" | "end_vacation" | "wake_up_alarm"
+    ) {
+        match client
+            .query_opt(
+                "SELECT state FROM user_runtime_states WHERE user_id = $1 FOR UPDATE",
+                &[&user_id],
+            )
+            .await
+        {
+            Ok(Some(row)) if row.get::<_, String>(0) == "working" => {
+                return ToolOutcome::failure("A work session is active. End it before switching.");
+            }
+            Err(error) => return ToolOutcome::failure(error.to_string()),
+            _ => {}
+        }
+    }
+
     match name {
         "patch_file" => {
             let ToolInput::PatchFile(input) = decoded else {
@@ -3050,21 +3099,18 @@ where
                         if checked_part != "x" {
                             let after_brackets = rest[close_idx + 1..].trim();
                             let mut title = after_brackets;
-                            if let Some(h_idx) = after_brackets.find("h -") {
-                                let prefix = after_brackets[..h_idx].trim();
-                                if !prefix.is_empty()
-                                    && prefix.chars().all(|c| c.is_ascii_digit() || c == '.')
-                                {
-                                    title = after_brackets[h_idx + 3..].trim();
-                                }
-                            } else if let Some(dash_idx) = after_brackets.find('-') {
-                                let prefix = after_brackets[..dash_idx].trim();
-                                if prefix.is_empty()
-                                    || prefix
-                                        .chars()
-                                        .all(|c| c.is_ascii_digit() || c == '.' || c == 'h')
-                                {
-                                    title = after_brackets[dash_idx + 1..].trim();
+                            if let Some((prefix, remainder)) = after_brackets.split_once('-') {
+                                let prefix = prefix.trim().to_ascii_lowercase();
+                                let is_duration = ["h", "m", "min", "mins", "minutes"]
+                                    .iter()
+                                    .find_map(|unit| prefix.strip_suffix(unit))
+                                    .is_some_and(|number| {
+                                        let number = number.trim();
+                                        number.chars().all(|c| c.is_ascii_digit() || c == '.')
+                                            && number.parse::<f64>().is_ok()
+                                    });
+                                if prefix.is_empty() || is_duration {
+                                    title = remainder.trim();
                                 }
                             }
                             if !title.is_empty() {
@@ -3076,29 +3122,19 @@ where
             }
 
             if !active_task_titles.is_empty() {
-                let input_lower = task_id.trim().to_lowercase();
-                let mut matched_task = false;
-
-                if active_task_titles
-                    .iter()
-                    .any(|title| title.contains(&input_lower) || input_lower.contains(title))
-                {
-                    matched_task = true;
-                } else {
-                    let input_words: Vec<&str> = input_lower
+                // A shared word is not an identifier. Match the planned title, ignoring case and spacing.
+                let normalized = |title: &str| {
+                    title
                         .split_whitespace()
-                        .filter(|w| w.len() >= 3)
-                        .collect();
-                    for title in &active_task_titles {
-                        let title_words: Vec<&str> = title.split_whitespace().collect();
-                        if input_words.iter().any(|word| title_words.contains(word)) {
-                            matched_task = true;
-                            break;
-                        }
-                    }
-                }
-
-                if !matched_task {
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                };
+                let requested = normalized(task_id);
+                if !active_task_titles
+                    .iter()
+                    .any(|title| normalized(title) == requested)
+                {
                     let mut err_msg = format!(
                         "Error: task_id \"{}\" does not match any active task in tasks.md.\nAvailable active tasks:\n",
                         task_id
@@ -3111,8 +3147,9 @@ where
                 }
             }
 
-            let now = Utc::now().to_rfc3339();
-            let db_key = match user_day_for(client, user_id, Utc::now()).await {
+            let event_time = Utc::now();
+            let now = event_time.to_rfc3339();
+            let db_key = match user_day_for(client, user_id, event_time).await {
                 Ok(day) => day.work_log_key(),
                 Err(err) => {
                     error!(user_id, error = ?err, "🔴 FALLBACK: session start could not resolve user day - Reason: database lookup failed - Impact: work session was not started");
@@ -3128,6 +3165,9 @@ where
                 }
             };
 
+            if !work.ends_with('\n') {
+                work.push('\n');
+            }
             work.push_str(&format!(
                 "- session_start: {} (estimated {} mins) at {}\n",
                 task_id, est_mins, now
@@ -3154,10 +3194,22 @@ where
             let ToolInput::EndSession(input) = decoded else {
                 unreachable!("tool decoder returned a mismatched variant")
             };
+            let (_, metadata) = match active_work(client, user_id).await {
+                Ok(work) => work,
+                Err(error) => return error,
+            };
+            // The start may live in a previous local day's log.
+            let task = metadata["task_id"]
+                .as_str()
+                .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|title| !title.is_empty())
+                .map(|title| format!(" task: {title}"))
+                .unwrap_or_default();
             let actual = input.actual_minutes;
             let productivity = input.productive_level;
-            let now = Utc::now().to_rfc3339();
-            let db_key = match user_day_for(client, user_id, Utc::now()).await {
+            let event_time = Utc::now();
+            let now = event_time.to_rfc3339();
+            let db_key = match user_day_for(client, user_id, event_time).await {
                 Ok(day) => day.work_log_key(),
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
@@ -3166,8 +3218,11 @@ where
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
+            if !work.ends_with('\n') {
+                work.push('\n');
+            }
             work.push_str(&format!(
-                "- session_end: {} actual mins, productivity level {}% at {}\n",
+                "- session_end: {} actual mins, productivity level {}%{task} at {}\n",
                 actual, productivity, now
             ));
             if let Err(err) = save_memory(client, config, user_id, &db_key, &work).await {
@@ -3192,9 +3247,23 @@ where
                 unreachable!("tool decoder returned a mismatched variant")
             };
             let extension_minutes = input.extension_minutes;
+            let (started, mut metadata) = match active_work(client, user_id).await {
+                Ok(work) => work,
+                Err(error) => return error,
+            };
+            let estimate = metadata["estimated_minutes"].as_i64().unwrap_or(30);
+            // Existing sessions created before ends_at was stored use their original estimate.
+            let deadline = metadata["ends_at"]
+                .as_str()
+                .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                .unwrap_or_else(|| started + chrono::Duration::minutes(estimate));
+            let extended = deadline.max(Utc::now()) + chrono::Duration::minutes(extension_minutes);
+            metadata["ends_at"] = json!(extended);
+            metadata["estimated_minutes"] = json!(estimate + extension_minutes);
 
-            let now = Utc::now().to_rfc3339();
-            let db_key = match user_day_for(client, user_id, Utc::now()).await {
+            let event_time = Utc::now();
+            let now = event_time.to_rfc3339();
+            let db_key = match user_day_for(client, user_id, event_time).await {
                 Ok(day) => day.work_log_key(),
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
@@ -3203,6 +3272,9 @@ where
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
+            if !work.ends_with('\n') {
+                work.push('\n');
+            }
             work.push_str(&format!(
                 "- session_extend: extended by {} mins at {}\n",
                 extension_minutes, now
@@ -3210,18 +3282,13 @@ where
             if let Err(err) = save_memory(client, config, user_id, &db_key, &work).await {
                 return ToolOutcome::failure(err.to_string());
             }
-            let state_result = match apply_runtime_event(
-                client,
-                user_id,
-                "working",
-                "extend_session",
-                json!({ "estimated_minutes": extension_minutes }),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(err) => return ToolOutcome::failure(err),
-            };
+            let state_result =
+                match apply_runtime_event(client, user_id, "working", "extend_session", metadata)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(err) => return ToolOutcome::failure(err),
+                };
             ToolOutcome::success(format!(
                 "Work session extended by {} minutes. {}",
                 extension_minutes, state_result
@@ -3232,8 +3299,9 @@ where
                 unreachable!("tool decoder returned a mismatched variant")
             };
             let duration_minutes = input.duration_minutes;
-            let now = Utc::now().to_rfc3339();
-            let db_key = match user_day_for(client, user_id, Utc::now()).await {
+            let event_time = Utc::now();
+            let now = event_time.to_rfc3339();
+            let db_key = match user_day_for(client, user_id, event_time).await {
                 Ok(day) => day.work_log_key(),
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
@@ -3242,6 +3310,9 @@ where
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
+            if !work.ends_with('\n') {
+                work.push('\n');
+            }
             work.push_str(&format!(
                 "- break_start: {} mins at {}\n",
                 duration_minutes, now
@@ -3278,7 +3349,7 @@ where
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
             sleep.push_str(&format!(
-                "- sleep_start: estimated {:.1} hours at {}\n",
+                "- sleep_start: estimated {} hours at {}\n",
                 est_hours, now
             ));
             if let Err(err) = save_memory(client, config, user_id, "sleep", &sleep).await {
@@ -3621,11 +3692,11 @@ fn get_tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "start_session",
-                "description": "Starts an accountability work session.",
+                "description": "Starts an accountability work session. If one is active, keep its timer until the user ends it.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "task_id": { "type": "string", "description": "Description of the task being started." },
+                        "task_id": { "type": "string", "description": "Exact active task title from tasks.md, without the checkbox or duration prefix. If there are no planned tasks, describe the task." },
                         "estimated_minutes": { "type": "integer", "description": "Estimated duration in minutes." }
                     },
                     "required": ["task_id", "estimated_minutes"]
@@ -3815,6 +3886,100 @@ fn get_tool_definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL in DATABASE_URL and test admin/device tokens"]
+    async fn session_actions_preserve_deadlines_and_reject_stale_transitions() -> anyhow::Result<()>
+    {
+        let config = Config::from_env()?;
+        let pool = crate::db::create_pool(&config.database_url).await?;
+        crate::db::migrate(&pool).await?;
+        let user = Uuid::new_v4().to_string();
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO users (id,email) VALUES ($1,$2)",
+                &[&user, &format!("{user}@test.invalid")],
+            )
+            .await?;
+        client.execute("INSERT INTO devices (device_id,user_id,platform,app_version,notification_capability,usage_capability) VALUES ($1,$1,'android','qa','granted','granted')", &[&user]).await?;
+        let run =
+            |name: &'static str, args| run_tool_for_test(&pool, &config, &user, name, args, false);
+        let extend = || run("extend_session", json!({"extension_minutes":5}));
+        let end = || {
+            run(
+                "end_session",
+                json!({"actual_minutes":20,"productive_level":80}),
+            )
+        };
+        let alarm = || async {
+            client
+                .query_one(
+                    "select min(fire_at) from alarms where device_id = $1 and status='pending'",
+                    &[&user],
+                )
+                .await
+                .unwrap()
+                .get::<_, DateTime<Utc>>(0)
+        };
+        assert!(!extend().await.0);
+        assert!(run("patch_file",json!({"file_path":"tasks.md","patch":"<<<<<<< SEARCH\n=======\n- [ ] 25 min - Review the proposal\n- [ ] 2026 - Annual plan\n>>>>>>> REPLACE"})).await.0);
+        let start = |task: &str| {
+            run(
+                "start_session",
+                json!({"task_id":task,"estimated_minutes":30}),
+            )
+        };
+        assert!(!start("Clean the garage").await.0);
+        assert!(!start("Annual plan").await.0);
+        let (a, b) = tokio::join!(start("Review the proposal"), start("Review the proposal"));
+        assert_ne!(
+            a.0, b.0,
+            "concurrent first starts must have a single winner: {a:?} {b:?}"
+        );
+        let first = alarm().await;
+        for (name, args) in [
+            ("log_wake", json!({"sleep_quality":4})),
+            ("end_vacation", json!({})),
+            ("wake_up_alarm", json!({})),
+        ] {
+            let result = run(name, args).await;
+            assert!(!result.0, "{name} replaced work: {result:?}");
+            assert_eq!(alarm().await, first);
+        }
+        let (a, b) = tokio::join!(extend(), extend());
+        assert!(a.0 && b.0, "both extensions must commit: {a:?} {b:?}");
+        assert_eq!(alarm().await, first + chrono::Duration::minutes(10));
+        let row = client.query_one("select metadata->>'task_id', metadata->>'estimated_minutes' from user_runtime_states where user_id=$1", &[&user]).await?;
+        assert_eq!(row.get::<_, String>(0), "Review the proposal");
+        assert_eq!(row.get::<_, String>(1), "40");
+        assert!(!start("Review the proposal").await.0);
+        assert!(!start("2026 - Annual plan").await.0);
+        assert_eq!(alarm().await, first + chrono::Duration::minutes(10));
+        let (a, b) = tokio::join!(end(), end());
+        assert_ne!(a.0, b.0, "only one end may commit: {a:?} {b:?}");
+        let log: String = client.query_one(
+            "SELECT string_agg(content, E'\n') FROM user_memories WHERE user_id=$1 AND memory_key LIKE 'work_log_%'",
+            &[&user],
+        ).await?.get(0);
+        assert_eq!(log.matches("- session_start:").count(), 1);
+        assert_eq!(log.matches("- session_extend:").count(), 2);
+        assert_eq!(log.matches("- session_end:").count(), 1);
+        assert!(log.contains("80% task: Review the proposal at "));
+        assert!(!end().await.0);
+        assert!(!extend().await.0);
+        assert!(start("2026 - Annual plan").await.0);
+        assert!(end().await.0);
+        assert!(run("start_break", json!({"duration_minutes":12})).await.0);
+        let break_end = alarm().await;
+        assert!(!extend().await.0);
+        assert_eq!(alarm().await, break_end);
+        assert!(run("start_sleep", json!({"estimated_hours":7.25})).await.0);
+        let wake = alarm().await;
+        assert!(run("wake_up_alarm", json!({})).await.0);
+        assert!((alarm().await - wake).num_seconds().abs() < 5);
+        Ok(())
+    }
 
     #[test]
     fn wake_target_only_uses_an_active_well_formed_sleep_entry() {

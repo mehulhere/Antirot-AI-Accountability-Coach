@@ -1,15 +1,12 @@
 import SwiftUI
 
 enum CoachStageLayoutMetrics {
-    static let backgroundAssetName = "AntirotCoachEditorial"
-    static let imageVerticalPositionFraction: CGFloat = 0.52
+    static func diameter(in size: CGSize) -> CGFloat {
+        max(0, min(size.width, size.height, 280)) * 0.9
+    }
 }
 
-// MARK: - Coach Stage
-
-/// Fixed warm editorial background for the Coach home screen. The subject and
-/// architectural depth are baked into the artwork while SwiftUI contrast
-/// overlays keep status, actions, and chat readable across iPhone crops.
+/// The coach sits in the space between the header and the session controls.
 struct CoachStage: View {
     let emotion: CoachEmotion
     var isThinking: Bool = false
@@ -18,29 +15,28 @@ struct CoachStage: View {
 
     var body: some View {
         GeometryReader { proxy in
-            Image(CoachStageLayoutMetrics.backgroundAssetName)
-                .resizable()
-                .scaledToFill()
-                .scaleEffect(reduceMotion ? 1 : animatedScale)
-                .offset(y: reduceMotion ? 0 : (motionPhase ? -2 : 2))
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .clipped()
-                .overlay {
-                    LinearGradient(
-                        colors: [
-                            Color.arDeepBg.opacity(0.32),
-                            Color.clear,
-                            Color.clear,
-                            Color.arDeepBg.opacity(0.52)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .allowsHitTesting(false)
-                }
-                .overlay(emotion.accentColor.opacity(isThinking ? 0.06 : 0.02))
+            let diameter = CoachStageLayoutMetrics.diameter(in: proxy.size)
+            ZStack {
+                Circle()
+                    .fill(RadialGradient(
+                        colors: [.arPrimary, .arBg],
+                        center: .center,
+                        startRadius: diameter * 0.12,
+                        endRadius: diameter * 0.5
+                    ))
+                Circle()
+                    .stroke(emotion.accentColor.opacity(0.28), lineWidth: 1)
+                    .scaleEffect(0.75)
+                Image(systemName: isThinking ? "ellipsis.bubble.fill" : "face.smiling")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(.arAccent)
+                    .frame(width: diameter * 0.42, height: diameter * 0.42)
+            }
+            .frame(width: diameter, height: diameter)
+            .scaleEffect(reduceMotion || !motionPhase ? 1 : 1.035)
+            .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
-        .ignoresSafeArea()
         .accessibilityHidden(true)
         .onAppear {
             guard !reduceMotion else { return }
@@ -48,10 +44,5 @@ struct CoachStage: View {
                 motionPhase = true
             }
         }
-    }
-
-    private var animatedScale: CGFloat {
-        let base: CGFloat = emotion == .impatient || emotion == .strict ? 1.012 : 1.004
-        return base + (motionPhase ? (isThinking ? 0.012 : 0.004) : 0)
     }
 }

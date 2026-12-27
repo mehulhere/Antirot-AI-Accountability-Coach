@@ -1,5 +1,6 @@
 # Done
 
+- Verified signed v0.1.0 on an Android 15 emulator. It cold-started twice and opened Google sign-in. Account login on a physical device remains untested.
 - Manually verify `/override`, `/vacation`, natural chat tool use, protected edit flow, cron reminders, and loud alarm fallback in a backend app flow.
 - Manually verify `start_sleep`, good morning auto-wake logging, sleep-debt calculation, normal alarm fallback, and hidden-buffer loud wake escalation in a backend app flow.
 - Manually verify `list_active_triggers`, early completion clearing, early wake clearing, stale callback ignoring, and `reschedule_trigger` for "I need more time" in a backend app flow.
@@ -120,3 +121,6 @@
 - After deploying the backend prompt changes, rerun both enabled LLM suites through LLM-33 and verify the Crof quality judge completes successfully.
 - Review Crof case LLM-19 and verify repeated ownership demands fail `nonRoboticConversation`, while low empathy alone remains diagnostic and cannot fail a case.
 - On an iPhone running iOS 17, sync a backend alarm with a fractional timestamp. On iOS and Android, speak continuously for 60 seconds and verify recording stops. Reopen the Android voice message after refreshing the view and verify playback works.
+- On Android, check Speak, draft retention, and the session action after opening Settings and returning to the coach. Confirm both test alarms still sound on a device.
+- Verified on an Android API 35 emulator with a disposable backend that permission denial leaves 61 jobs pending, granting schedules them, Extend and End replace the series, and cancellation clears all stored and OS alarms.
+- Verified the Android coach layout on an API 35 emulator in both themes with offline sample sessions, including draft retention, the session countdown, expiry and long threads. A normal test alarm opened in the debug app.

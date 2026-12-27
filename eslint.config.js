@@ -36,14 +36,6 @@ export default tseslint.config(
     },
     {
         files: ["**/*.ts", "**/*.tsx"],
-        languageOptions: {
-            parserOptions: {
-                projectService: {
-                    allowDefaultProject: ["scripts/*.ts"]
-                },
-                tsconfigRootDir: import.meta.dirname
-            }
-        },
         rules: {
             "@typescript-eslint/consistent-type-imports": "error",
             "@typescript-eslint/no-explicit-any": "error",

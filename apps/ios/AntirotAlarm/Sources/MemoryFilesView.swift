@@ -24,14 +24,14 @@ struct MemoryFilesView: View {
                         } label: {
                             Text("\(key).md")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(selectedKey == key ? .white : .arTextSecondary)
+                                .foregroundStyle(selectedKey == key ? .arTextPrimary : .arTextSecondary)
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
                                 .background(
                                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                                         .fill(
                                             selectedKey == key
-                                                ? Color.arAccent.opacity(0.82)
+                                                ? Color.arPrimary
                                                 : Color.arElevated.opacity(0.58)
                                         )
                                 )

@@ -35,10 +35,12 @@ final class CoachViewModel: ObservableObject {
     }
 
     private(set) var isSessionActive = true
+    private var runtimeRevision = 0
 
     // Requests may outlive the signed-in view. Retire this model permanently on logout.
     func endSession() {
         isSessionActive = false
+        _ = SharedTaskStore.write(.empty)
         emotionResetTask?.cancel()
         audioPlayer?.stop()
         audioPlayer = nil
@@ -61,17 +63,6 @@ final class CoachViewModel: ObservableObject {
         diagnosticEvents.removeAll()
     }
 
-    func handleQuickAction(_ action: CoachQuickAction, client: APIClient) async {
-        guard isSessionActive else { return }
-        if action.fillsDraft {
-            draft = action.message
-            statusText = "Finish the sentence"
-            return
-        }
-
-        await send(action.message, client: client)
-    }
-
     func sendDraft(client: APIClient) async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -81,10 +72,12 @@ final class CoachViewModel: ObservableObject {
 
     func refreshRuntimeState(client: APIClient, deviceId: String) async {
         guard isSessionActive else { return }
+        runtimeRevision += 1
+        let revision = runtimeRevision
         let previous = runtimeState
         do {
             let response = try await client.fetchRuntimeState(deviceId: deviceId)
-            guard isSessionActive else { return }
+            guard isSessionActive, revision == runtimeRevision else { return }
             isBackendReachable = true
             if let payload = response.runtimeState, let nextState = payload.state, !nextState.isEmpty {
                 runtimeState = nextState
@@ -98,7 +91,7 @@ final class CoachViewModel: ObservableObject {
                 )
             }
         } catch {
-            guard isSessionActive else { return }
+            guard isSessionActive, revision == runtimeRevision else { return }
             isBackendReachable = false
             recordDiagnosticEvent(
                 kind: "state.refresh_failed",
@@ -110,6 +103,8 @@ final class CoachViewModel: ObservableObject {
 
     private func applyRuntimeState(from response: ChatCoachResponse) {
         guard let nextState = response.runtimeState?.state, !nextState.isEmpty else { return }
+        // A refresh started before this reply must not overwrite the new state.
+        runtimeRevision += 1
         let previous = runtimeState
         runtimeState = nextState
         runtimeMetadata = response.runtimeState?.metadata

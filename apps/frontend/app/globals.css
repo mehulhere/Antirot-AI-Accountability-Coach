@@ -127,11 +127,6 @@ body {
     letter-spacing: -0.01em;
 }
 
-.chat-header-status {
-    font-size: 12px;
-    color: var(--text-muted);
-}
-
 .chat-header-actions {
     margin-left: auto;
     display: flex;
@@ -497,39 +492,6 @@ body {
     gap: 8px;
 }
 
-/* ── Action Grid ───────────────────────────────────────────────── */
-
-.action-grid {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-}
-
-.action-btn {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text-secondary);
-    background: var(--surface);
-    border: none;
-    padding: 10px 14px;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    transition: color 0.15s, background 0.15s;
-}
-
-.action-btn:hover {
-    color: var(--text);
-    background: var(--elevated);
-}
-
-.action-btn:disabled {
-    opacity: 0.4;
-    cursor: default;
-}
-
 /* ── Memory Tabs ───────────────────────────────────────────────── */
 
 .memory-tabs {
@@ -784,23 +746,6 @@ body {
 .icon-btn:hover {
     color: var(--text-secondary);
     background: var(--surface);
-}
-
-.danger-btn {
-    font-size: 13px;
-    font-weight: 500;
-    font-family: inherit;
-    color: var(--danger);
-    background: rgba(255, 69, 58, 0.06);
-    border: none;
-    padding: 8px 14px;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    transition: background 0.15s;
-}
-
-.danger-btn:hover {
-    background: rgba(255, 69, 58, 0.12);
 }
 
 /* ── Toggle ────────────────────────────────────────────────────── */

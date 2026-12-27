@@ -287,12 +287,22 @@ async function main() {
             estimated_minutes: 25
         });
         assert.equal(alarmResult.ok, true, alarmResult.result);
+        const preview = () => api(
+            backend.baseUrl,
+            `/v1/alarms/pending?deviceId=${encodeURIComponent(alarmFixture.deviceId)}&preview=true&limit=200`,
+            { headers: authHeaders(alarmFixture.deviceToken) }
+        );
+        const previewed = await preview();
+        assert.equal(previewed.length, 61);
+        assert.ok(previewed.every((alarm) => !alarm.deliveryToken));
+        assert.deepEqual(await preview(), previewed);
         const leasedGeneration = await api(
             backend.baseUrl,
             `/v1/alarms/pending?deviceId=${encodeURIComponent(alarmFixture.deviceId)}&reconcile=true&limit=200`,
             { headers: authHeaders(alarmFixture.deviceToken) }
         );
         assert.equal(leasedGeneration.alarms.length, 61, "one reconciliation fetch must drain all 61 alarms");
+        assert.deepEqual(await preview(), previewed, "preview must include leased alarms without exposing tokens");
         const leased = leasedGeneration.alarms[0];
         const confirmation = {
             deviceId: alarmFixture.deviceId,
@@ -512,11 +522,13 @@ async function main() {
             "# Planned Work\n- [ ] Write backend userflow tests\n"
         );
 
-        let result = await runTool(backend.baseUrl, fixture.userId, "start_session", {
+        const startWork = () => runTool(backend.baseUrl, fixture.userId, "start_session", {
             task_id: "Write backend userflow tests",
             estimated_minutes: 25
         });
-        assert.equal(result.ok, true, result.result);
+        const starts = await Promise.all([startWork(), startWork()]);
+        assert.equal(starts.filter(attempt => attempt.ok).length, 1);
+        let result = starts.find(attempt => attempt.ok);
         assertState(result.snapshot, "working");
         assertAlarmFamily(result.snapshot, "session_alarm");
         pass("UF-02 start_session enters working");
@@ -529,14 +541,47 @@ async function main() {
         assertAlarmFamily(result.snapshot, "session_alarm");
         pass("UF-03 extend_session replaces work alarms");
 
-        result = await runTool(backend.baseUrl, fixture.userId, "end_session", {
+        const duplicateStart = await startWork();
+        assert.equal(duplicateStart.ok, false);
+        assert.deepEqual(duplicateStart.snapshot.runtimeState, result.snapshot.runtimeState);
+        assert.deepEqual(duplicateStart.snapshot.alarmCounts, result.snapshot.alarmCounts);
+        pass("Simultaneous starts have a single winner and a repeated start preserves the extension");
+
+        const syncUrl = `/v1/alarms/pending?deviceId=${encodeURIComponent(fixture.deviceId)}&reconcile=true&limit=200`;
+        const syncHeaders = authHeaders(fixture.deviceToken);
+        const blocked = await api(backend.baseUrl, `${syncUrl}&cancellationsOnly=true`, { headers: syncHeaders });
+        assert.equal(blocked.alarms.length, 0);
+        assert.equal(blocked.cancellations.length, 1);
+        const resumed = await api(backend.baseUrl, syncUrl, { headers: syncHeaders });
+        assert.equal(resumed.alarms.length, 61);
+        pass("A device without permission can cancel old alarms without leasing the replacement");
+
+        const end = () => runTool(backend.baseUrl, fixture.userId, "end_session", {
             actual_minutes: 25,
             productive_level: 80
         });
-        assert.equal(result.ok, true, result.result);
-        assertState(result.snapshot, "idle");
-        assertAlarmFamily(result.snapshot, "idle_alarm");
-        pass("UF-04 end_session enters noisy idle");
+        const snooze = (alarm) => api(backend.baseUrl, `/v1/alarms/${encodeURIComponent(alarm.id)}/snooze`, {
+            method: "POST",
+            headers: syncHeaders,
+            body: JSON.stringify({ deviceId: fixture.deviceId, action: "snooze", minutes: 9, at: new Date().toISOString() })
+        }).catch((error) => {
+            assert.match(error.message, /HTTP 409/u, "a superseded snooze should conflict without deadlocking");
+            return null;
+        });
+        const [firstEnd, secondEnd, firstSnooze, secondSnooze] = await Promise.all([
+            end(), end(), snooze(resumed.alarms[0]), snooze(resumed.alarms[1])
+        ]);
+        assert.notEqual(firstEnd.ok, secondEnd.ok, "a concurrent End may commit once");
+        assert.ok(!firstSnooze || !secondSnooze, "only one sibling can replace the series");
+        const afterEnd = await snapshot(backend.baseUrl, fixture.userId, fixture.deviceId);
+        assertState(afterEnd, "idle");
+        assertAlarmFamily(afterEnd, "idle_alarm");
+        const workStats = await api(backend.baseUrl, "/v1/stats", { headers: syncHeaders });
+        assert.equal(workStats.today.sessionsCompleted, 1);
+        assert.equal(workStats.today.tasksDone, 1);
+        assert.equal(workStats.today.workMinutes, 25);
+        assert.equal(workStats.checkedTasksTotal, 0);
+        pass("UF-04 concurrent ends and snoozes leave one completed session and only idle alarms");
 
         result = await runTool(backend.baseUrl, fixture.userId, "start_break", {
             duration_minutes: 15

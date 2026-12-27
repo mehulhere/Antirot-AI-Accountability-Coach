@@ -130,6 +130,11 @@ final class SettingsStore: ObservableObject {
         Self.normalizedServerURL(serverURL)
     }
 
+    // Background alarm handlers can outlive the foreground settings instance.
+    func isCurrentDevice(_ id: String) -> Bool {
+        defaults.string(forKey: Keys.deviceId) == id
+    }
+
     func resetBackendSession() {
         serverURL = Self.defaultServerURL
         apiToken = ""

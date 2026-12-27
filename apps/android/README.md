@@ -2,9 +2,15 @@
 
 Antirot is the Android client for the Antirot coach. The app connects to the Antirot backend (`api.antirot.org`) for auth, alarms, speech, and coach intelligence.
 
+## Coach appearance
+
+Choose **Settings → Coach theme** to change the illustration. Mira is the default. The choice stays on this device across restarts and does not change prompts, voice, reminders or session state. With the keyboard open or while a timer is running, the coach moves into the header.
+
 ## Try a session
 
 Tell the coach what you plan to do and for how long. Check that the app shows a work session and schedules an alarm. When you finish, report your focused minutes in chat and check that the next action reflects the new state. The [quick actions](app/src/main/java/com/mehulhere/antirot/CoachQuickAction.java) depend on the current session.
+
+Before a session, the coach shows the local date and time. During a work block, the countdown uses the server deadline and shows the local end time. The scale tracks elapsed time when the server provides the block length. If the deadline is missing, the coach explains why the timer is unavailable. Reaching zero prompts a check-in and does not log work or dismiss alarms.
 
 ## Setup
 
@@ -15,12 +21,12 @@ Minimum useful manual test:
 1. Run the app on a real Android phone.
 2. Grant notification permission.
 3. Allow exact alarms if Android prompts.
-4. Tap "Schedule normal test alarm".
-5. Tap "Schedule loud test alarm".
-6. Test "I'm awake", "Snooze", and "Need more time".
-7. Tap "Speak", talk for at least 10 seconds, pause, and verify the transcript is sent to coach chat.
-8. Tap "Refresh state options" and verify coach chips change with idle, working, break, sleeping, vacation, or unknown state.
-9. Open usage-access settings and grant Antirot access if you want last-30-minute app usage summaries.
+4. Use the sliders icon to open **Settings** and tap **Test normal alarm**.
+5. Tap **Test loud alarm**.
+6. Test **I’m awake**, **Snooze** and **Need more time**.
+7. Sign in with Google, return to the coach and tap the microphone. Speak for at least 10 seconds, pause and verify the transcript reaches the coach.
+8. In **Settings**, tap **Refresh coach status**. Check that the countdown still points to the same end time and the action matches the current state. Idle offers **Start a work block** and working offers **Finish work block**.
+9. Open **Usage access settings** and grant Antirot access if you want last-30-minute app usage summaries.
 
 ## Build APK
 

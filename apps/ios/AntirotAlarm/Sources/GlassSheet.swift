@@ -371,7 +371,7 @@ struct GlassSheet: View {
                 Button(action: onSend) {
                     Image(systemName: "arrow.up")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.arDeepBg)
                         .frame(
                             width: ChatSheetMetrics.minimumControlSize,
                             height: ChatSheetMetrics.minimumControlSize
@@ -395,7 +395,7 @@ struct GlassSheet: View {
         Button(action: onMic) {
             Image(systemName: isRecording ? "stop.fill" : "mic.fill")
                 .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(.white)
+                .foregroundStyle(.arDeepBg)
                 .frame(width: size, height: size)
                 .background(
                     isRecording ? Color.arDanger : Color.arAccent,
@@ -578,7 +578,7 @@ private struct GlassChatRow: View {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(isUser ? Color.arAccent.opacity(0.24) : Color.arElevated)
+                    .fill(isUser ? Color.arPrimary : Color.arElevated)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
@@ -605,7 +605,7 @@ private struct GlassChatRow: View {
             isRecording: false,
             isSending: false,
             statusText: "Ready",
-            latestOneLiner: "Watching.",
+            latestOneLiner: CoachEmotion.watching.ambientOneLiner,
             onMic: {},
             onSend: {},
             onPlayVoiceMessage: { _ in }

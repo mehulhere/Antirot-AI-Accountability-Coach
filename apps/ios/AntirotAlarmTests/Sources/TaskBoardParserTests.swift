@@ -43,6 +43,23 @@ final class TaskBoardParserTests: XCTestCase {
         XCTAssertEqual(snapshot.done.map(\.title), ["Ship Google login", "Fix iOS state sync"])
     }
 
+    func testCrossMidnightSessionUsesRecordedTitleAndIgnoresNotes() {
+        let board = TaskBoardParser.parse(
+            tasksMarkdown: "- [x] Review at home",
+            workLogMarkdown: """
+            A note mentioning session_end: is not an event.
+            - session_end: 10 actual mins, productivity level 80% task: Review at home at 2026-07-06T00:10:00Z
+            - session_start: Review at home (estimated 20 mins) at 2026-07-06T00:15:00Z
+            - session_end: 15 actual mins, productivity level 100% at 2026-07-06T00:30:00Z
+            """,
+            runtimeState: "idle",
+            runtimeMetadata: nil
+        )
+        XCTAssertEqual(board.done.map(\.title), ["Review at home", "Review at home"])
+        XCTAssertEqual(TaskBoardPresentation.totalRecordedMinutes(items: board.done), 25)
+        XCTAssertEqual(board.done.last?.detail, "10 actual mins, productivity level 80% at 2026-07-06T00:10:00Z")
+    }
+
     func testNoLiveTaskOutsideWorkingState() {
         let snapshot = TaskBoardParser.parse(
             tasksMarkdown: "# Task Pipeline\n- [ ] Write tests\n",
@@ -60,5 +77,28 @@ final class TaskBoardParserTests: XCTestCase {
         let timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kolkata"))
 
         XCTAssertEqual(TaskBoardParser.todayWorkLogKey(now: date, timeZone: timeZone), "work_log_2026_08_10")
+    }
+
+    func testActiveTaskIsNotAlsoPendingAndCompletedChecklistCannotHideMinutes() {
+        let completed = (1...30).map { "- [x] Older task \($0)" }.joined(separator: "\n")
+        let board = TaskBoardParser.parse(
+            tasksMarkdown: completed + "\n- [ ] 1h - Build app\n- [x] Review",
+            workLogMarkdown: "- session_start: Review (estimated 30 mins) at noon\n- session_end: 25 actual mins",
+            runtimeState: "working",
+            runtimeMetadata: #"{"task_id":"Build app","estimated_minutes":30}"#
+        )
+        XCTAssertTrue(board.pending.isEmpty)
+        XCTAssertEqual(board.done.filter { $0.title == "Review" }.count, 1)
+        XCTAssertEqual(TaskBoardPresentation.totalRecordedMinutes(items: board.done), 25)
+    }
+
+    func testTaskMatchingCollapsesWhitespaceButKeepsNumericPrefixes() {
+        let board = TaskBoardParser.parse(
+            tasksMarkdown: "- [ ] Review  PR\n* [ ] 2026 - Annual plan\n- [ ] 30m - Review PR",
+            workLogMarkdown: "",
+            runtimeState: "working",
+            runtimeMetadata: #"{"task_id":"review pr"}"#
+        )
+        XCTAssertEqual(board.pending.map(\.title), ["2026 - Annual plan"])
     }
 }

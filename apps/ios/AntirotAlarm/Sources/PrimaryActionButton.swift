@@ -33,7 +33,7 @@ struct PrimaryActionButton: View {
             .foregroundStyle(.arDeepBg)
             .padding(.horizontal, 20)
             .frame(maxWidth: .infinity, minHeight: 76)
-            .background(Color.arAccent, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .background(Color.arAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(PrimaryActionButtonStyle())
         .disabled(isBusy)

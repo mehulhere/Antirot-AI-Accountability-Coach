@@ -27,7 +27,7 @@ struct PlanView: View {
             }
 
             if !routineItems.isEmpty {
-                CinematicKicker(title: "Routine", icon: "repeat", tint: .arAmber)
+                CinematicKicker(title: "Routine", icon: "repeat", tint: .arSky)
 
                 VStack(spacing: 0) {
                     ForEach(Array(routineItems.enumerated()), id: \.offset) { index, item in

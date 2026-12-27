@@ -1,0 +1,6 @@
+<resources>
+    <style name="AntirotTheme" parent="AntirotBaseTheme">
+        <item name="android:windowLightNavigationBar">@bool/antirot_light_bars</item>
+        <item name="android:navigationBarColor">@color/antirot_background</item>
+    </style>
+</resources>

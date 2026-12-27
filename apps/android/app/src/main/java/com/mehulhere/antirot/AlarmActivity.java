@@ -4,6 +4,9 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.content.Intent;
 import android.media.MediaPlayer;
+import android.graphics.Typeface;
+import android.widget.ScrollView;
+import android.widget.ImageView;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.WindowManager;
@@ -12,12 +15,16 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
 
 public class AlarmActivity extends android.app.Activity {
+    private static final Set<String> OPEN_ALARM_IDS = new HashSet<>();
     private MediaPlayer player;
     private AlarmJob alarm;
+    private boolean actionInProgress;
+    private boolean ownsAlarm;
+    private boolean resumed;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -28,107 +35,139 @@ public class AlarmActivity extends android.app.Activity {
                         WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         );
         alarm = AlarmReceiver.fromIntent(getIntent());
-        startSound();
+        if (!new AlarmScheduler(this).isTracked(alarm) || !OPEN_ALARM_IDS.add(alarm.id)) {
+            finish();
+            return;
+        }
+        ownsAlarm = true;
         setContentView(buildView());
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!ownsAlarm || !new AlarmScheduler(this).isTracked(alarm)) {
+            finish();
+            return;
+        }
+        resumed = true;
+        if (!actionInProgress) startSound();
+    }
+
+    @Override
+    protected void onPause() {
+        resumed = false;
+        stopSound();
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         stopSound();
+        if (ownsAlarm) OPEN_ALARM_IDS.remove(alarm.id);
         super.onDestroy();
     }
 
-    private LinearLayout buildView() {
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private ScrollView buildView() {
+        ScrollView screen = new ScrollView(this);
+        screen.setFillViewport(true);
+        screen.setFitsSystemWindows(true);
+        screen.setBackgroundColor(getColor(R.color.antirot_background));
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
-        root.setPadding(48, 48, 48, 48);
-        root.setBackgroundColor(0xFF101418);
+        root.setPadding(dp(24), dp(32), dp(24), dp(32));
+        screen.addView(root);
+
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.ic_antirot);
+        mark.setContentDescription("Antirot");
+        root.addView(mark, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         TextView title = new TextView(this);
         title.setText(alarm.title == null ? "Antirot" : alarm.title);
-        title.setTextColor(0xFFF5F7FA);
-        title.setTextSize(28);
+        title.setTextColor(getColor(R.color.antirot_text));
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        title.setPadding(0, dp(16), 0, 0);
+        title.setTextSize(30);
         title.setGravity(Gravity.CENTER);
         root.addView(title);
 
         TextView message = new TextView(this);
         message.setText(alarm.message == null ? "Come back." : alarm.message);
-        message.setTextColor(0xFFA7B0BA);
+        message.setTextColor(getColor(R.color.antirot_muted));
         message.setTextSize(18);
         message.setGravity(Gravity.CENTER);
-        message.setPadding(0, 24, 0, 32);
+        message.setPadding(0, dp(12), 0, dp(40));
         root.addView(message);
 
-        root.addView(button("I'm awake", () -> finishWithAction("ack", 0)));
-        root.addView(button("Snooze", () -> finishWithAction("snooze", 9)));
-        root.addView(button("Need more time", () -> finishWithAction("snooze", 15)));
-        return root;
+        root.addView(CoachPanel.action(this, "I'm awake", true, () -> finishWithAction("ack", 0)));
+        root.addView(snoozeButton("Snooze · 9 min", 9));
+        root.addView(snoozeButton("Need more time · 15 min", 15));
+        return screen;
     }
 
-    private Button button(String text, Runnable action) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setOnClickListener(view -> action.run());
+    private Button snoozeButton(String label, int minutes) {
+        Button button = CoachPanel.action(this, label, false, () -> finishWithAction("snooze", minutes));
+        button.setGravity(Gravity.CENTER);
         return button;
     }
 
     private void finishWithAction(String action, int minutes) {
+        if (actionInProgress) return;
+        AlarmScheduler scheduler = new AlarmScheduler(this);
+        if (!scheduler.isTracked(alarm)) {
+            finish();
+            return;
+        }
+        actionInProgress = true;
         stopSound();
+        if (alarm.isLocalTest()) {
+            if (minutes > 0) {
+                AlarmScheduler.ScheduleResult result = scheduler.schedule(alarm.localSnooze(minutes));
+                if (!result.scheduled) {
+                    Toast.makeText(this, result.message, Toast.LENGTH_LONG).show();
+                    actionInProgress = false;
+                    startSound();
+                    return;
+                }
+            }
+            scheduler.cancelAlarm(alarm.id);
+            finish();
+            return;
+        }
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (manager != null) {
             manager.cancel(alarm.id.hashCode());
         }
-        new AntirotApiClient(this).acknowledge(alarm.id, action, minutes, message -> runOnUiThread(() -> {
+        AntirotApiClient api = new AntirotApiClient(this);
+        api.acknowledge(alarm.id, action, minutes, message -> runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || !api.isCurrentSession(this) || !scheduler.isTracked(alarm)) {
+                finish();
+                return;
+            }
             if (message.startsWith("🔴 FALLBACK:")) {
                 Toast.makeText(this, "Alarm action failed; tap again to retry. " + message, Toast.LENGTH_LONG).show();
+                actionInProgress = false;
                 startSound();
                 return;
             }
-            new AlarmScheduler(this).cancelSeries(java.util.Collections.singleton(alarm.seriesId));
+            scheduler.runInCurrentSession(api, () -> scheduler.cancelSeries(java.util.Collections.singleton(alarm.seriesId)));
             reconcileAfterAction();
         }));
     }
 
     private void reconcileAfterAction() {
-        AntirotApiClient api = new AntirotApiClient(this);
-        api.fetchPendingAlarms(new AntirotApiClient.AlarmCallback() {
-            @Override
-            public void onAlarms(List<AlarmJob> alarms, List<String> cancelledSeriesIds, List<String> cancelledAlarmIds) {
-                AlarmScheduler scheduler = new AlarmScheduler(AlarmActivity.this);
-                scheduler.cancelSeries(cancelledSeriesIds);
-                for (String alarmId : cancelledAlarmIds) {
-                    scheduler.cancelAlarm(alarmId);
-                }
-                List<AlarmJob> scheduled = new ArrayList<>();
-                for (AlarmJob pending : alarms) {
-                    AlarmScheduler.ScheduleResult result = scheduler.schedule(pending);
-                    if (result.scheduled) {
-                        scheduled.add(pending);
-                    }
-                }
-                api.reconcileAlarms(scheduled, cancelledSeriesIds, result -> runOnUiThread(() -> {
-                    if (result.startsWith("🔴 FALLBACK:")) {
-                        Toast.makeText(AlarmActivity.this, "Alarm reconciliation will retry. " + result, Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    finish();
-                }));
-            }
-
-            @Override
-            public void onResult(String message) {
-                runOnUiThread(() -> Toast.makeText(
-                        AlarmActivity.this,
-                        "Alarm replacement will retry. " + message,
-                        Toast.LENGTH_LONG
-                ).show());
-            }
-        });
+        AlarmSyncWorker.runNow(this);
+        finish();
     }
 
     private void startSound() {
+        if (!resumed || player != null) return;
         try {
             player = MediaPlayer.create(this, NotificationHelper.alarmSound(this, alarm.severity));
             if (player != null) {

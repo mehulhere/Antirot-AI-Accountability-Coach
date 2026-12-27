@@ -16,10 +16,14 @@ public class AlarmReceiver extends BroadcastReceiver {
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_MESSAGE = "message";
     public static final String EXTRA_FIRE_AT = "fireAt";
+    private static final String EXTRA_EXPIRES_AT = "expiresAt";
 
     @Override
     public void onReceive(Context context, Intent intent) {
         AlarmJob alarm = fromIntent(intent);
+        if (!new AlarmScheduler(context).isTracked(alarm)) {
+            return;
+        }
         Intent activityIntent = AlarmActivity.intent(context, alarm);
         activityIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         context.startActivity(activityIntent);
@@ -63,6 +67,7 @@ public class AlarmReceiver extends BroadcastReceiver {
         intent.putExtra(EXTRA_TITLE, alarm.title);
         intent.putExtra(EXTRA_MESSAGE, alarm.message);
         intent.putExtra(EXTRA_FIRE_AT, alarm.fireAtMillis);
+        intent.putExtra(EXTRA_EXPIRES_AT, alarm.expiresAtMillis);
     }
 
     static AlarmJob fromIntent(Intent intent) {
@@ -76,7 +81,8 @@ public class AlarmReceiver extends BroadcastReceiver {
                 intent.getStringExtra(EXTRA_TITLE),
                 intent.getStringExtra(EXTRA_MESSAGE),
                 intent.getLongExtra(EXTRA_FIRE_AT, System.currentTimeMillis()),
-                true
+                true,
+                intent.getLongExtra(EXTRA_EXPIRES_AT, Long.MAX_VALUE)
         );
     }
 }

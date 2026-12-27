@@ -87,11 +87,19 @@ enum AlarmKitCenter {
         return "AlarmKit unavailable. Requires iOS 26 SDK/device support."
     }
 
+    static var canSchedule: Bool {
+        #if canImport(AlarmKit)
+        if #available(iOS 26.1, *) {
+            return AlarmManager.shared.authorizationState == .authorized
+        }
+        #endif
+        return false
+    }
+
     static func schedule(_ alarm: AlarmJob, soundName: String?) async throws -> Bool {
         #if canImport(AlarmKit)
         if #available(iOS 26.1, *) {
-            let authorization = AlarmManager.shared.authorizationState
-            guard authorization == .authorized else {
+            guard canSchedule else {
                 return false
             }
             return try await scheduleAuthorized(alarm, soundName: soundName)
@@ -136,7 +144,7 @@ enum AlarmKitCenter {
         let attributes = AlarmAttributes<AntirotAlarmMetadata>(
             presentation: presentation,
             metadata: AntirotAlarmMetadata(antirotId: alarm.id, severity: alarm.severity.rawValue),
-            tintColor: alarm.severity == .normal ? .orange : .red
+            tintColor: alarm.severity == .normal ? .arPrimary : .arUrgentFill
         )
         let id = UUID(uuidString: stableUuidString(alarm.id)) ?? UUID()
         let sound = soundName.map(AlertConfiguration.AlertSound.named) ?? .default

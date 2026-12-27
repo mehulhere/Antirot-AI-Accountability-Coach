@@ -133,7 +133,9 @@ assert.match(androidGradle, /play-services-auth/u, "Android production sign-in m
 assert.match(androidGradle, /work-runtime/u, "Android must include autonomous background alarm synchronization");
 const iosSettingsView = await read("apps/ios/AntirotAlarm/Sources/SettingsView.swift");
 assert.match(iosSettingsView, /coach\.endSession\(\)\s+settings\.resetBackendSession\(\)/u, "iOS logout must retire the coach before resetting credentials");
-assert.match(androidMain, /clearCoachSession\(\);\s+settings\.resetBackendSession\(\);/u, "Android logout must retire chat and audio before resetting credentials");
+const androidScheduler = await read("apps/android/app/src/main/java/com/mehulhere/antirot/AlarmScheduler.java");
+assert.match(androidMain, /private void resetBackendSession\(\) \{\s*clearCoachSession\(\);\s*new AlarmScheduler\(this\)\.resetBackendSession\(settings\);/u, "Android logout must retire chat and audio before resetting credentials");
+assert.match(androidScheduler, /void resetBackendSession\(SettingsStore settings\) \{\s*synchronized \(LOCK\) \{\s*settings\.resetBackendSession\(\);\s*cancelAll\(\);/u, "Android logout must reset credentials and cancel alarms under the scheduler lock");
 const transcription = androidMain.slice(androidMain.indexOf(".transcribeAudio(file,"), androidMain.indexOf("private void refreshRuntimeState"));
 assert.match(transcription, /if \(session != coachSession\) \{\s*return;\s*\}[\s\S]*sendCoachMessage/u, "a delayed Android transcript must not enter the new account's chat");
 assert.doesNotMatch(androidApi.slice(androidApi.indexOf("private String request(")), /settings\.getApiToken\(/u, "Android worker threads must not adopt a later login's credentials");
@@ -166,7 +168,8 @@ for (const name of ["loadSnapshot", "loadPendingAlarms"]) {
     assert.match(body, /recordFallback/u, `${name} fallback must be recorded for diagnostics`);
 }
 assert.match(functionBody(frontend, "loadDiagnostics"), /Admin prompt diagnostics are intentionally unavailable/u, "browser diagnostics must not require an admin token");
-assert.doesNotMatch(functionBody(frontend, "todayWorkKey"), /getUTC/u, "frontend work-log tabs must follow the user's local day");
+assert.match(functionBody(frontend, "memoryTargetKey"), /key === "work" \? lastSnapshotRef\.current\?\.todayWorkLogKey : key/u, "the work tab must use the active account's daily log key");
+assert.match(routes, /today_work_log_key: user_day_for\(&\*\*client, &user_id, Utc::now\(\)\)\s*\.await\?\s*\.work_log_key\(\)/u, "the server must select the work log using the account's local day");
 assert.match(backendMain, /spawn_alarm_wake_worker\(state\.clone\(\)\)/u, "APNs outbox must drain without a request trigger");
 assert.match(backendLlm, /ORDER BY outbox\.next_attempt_at ASC, outbox\.created_at ASC/u, "retryable APNs failures must not starve later wake effects");
 assert.match(backendLlm, /THEN 'failed' ELSE 'pending'/u, "repeated APNs failures must dead-letter after bounded retries");

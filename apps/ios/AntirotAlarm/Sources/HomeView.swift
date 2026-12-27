@@ -38,21 +38,15 @@ struct HomeView: View {
     var body: some View {
         GeometryReader { _ in
             ZStack(alignment: .bottom) {
-                CoachStage(emotion: coach.coachEmotion, isThinking: coach.isSending)
-                    .ignoresSafeArea()
-                    .ignoresSafeArea(.keyboard)
-
-                homeHeader
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(.horizontal, 20)
-                    .padding(.top, HomeLayoutMetrics.headerTopPadding)
-                    .ignoresSafeArea(.keyboard)
-
-                actionStack
-                    .padding(.bottom, min(sheetHeight, actionClearance) + chatBottomClearance + 22)
-                    .padding(.horizontal, 20)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .ignoresSafeArea(.keyboard)
+                VStack(spacing: 12) {
+                    homeHeader
+                    CoachStage(emotion: coach.coachEmotion, isThinking: coach.isSending)
+                    actionStack
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, HomeLayoutMetrics.headerTopPadding)
+                .padding(.bottom, min(sheetHeight, actionClearance) + chatBottomClearance + 22)
+                .ignoresSafeArea(.keyboard)
 
                 GlassSheet(
                     height: $sheetHeight,
@@ -109,14 +103,23 @@ private extension HomeView {
     var homeHeader: some View {
         HStack(alignment: .top, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("COACH / \(connectionLabel)")
+                Text("YOUR COACH")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .tracking(1.2)
                     .foregroundStyle(.arAccent)
-                Text("No excuses.")
+                Text("What’s next?")
                     .font(.system(.largeTitle, design: .serif, weight: .semibold))
                     .foregroundStyle(.arTextPrimary)
                     .accessibilityAddTraits(.isHeader)
+
+                HStack(spacing: 7) {
+                    StatusDot(color: connectionColor, animated: !reduceMotion)
+                    Text(connectionLabel)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .tracking(0.8)
+                        .foregroundStyle(.arTextSecondary)
+                }
+                .padding(.top, 6)
             }
 
             Spacer(minLength: 8)
@@ -126,22 +129,11 @@ private extension HomeView {
                 isActive: coach.runtimeState.lowercased() != "unknown"
             )
         }
-        .overlay(alignment: .bottomLeading) {
-            HStack(spacing: 7) {
-                StatusDot(color: connectionColor, animated: !reduceMotion)
-                Text(connectionLabel)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .tracking(0.8)
-                    .foregroundStyle(.arTextSecondary)
-            }
-            .offset(y: 24)
-        }
     }
 
     var actionStack: some View {
         let set = CoachStateActions.actions(for: coach.runtimeState)
         return VStack(spacing: 12) {
-            Spacer()
             if !set.secondary.isEmpty {
                 HStack(spacing: 10) {
                     ForEach(set.secondary) { button in

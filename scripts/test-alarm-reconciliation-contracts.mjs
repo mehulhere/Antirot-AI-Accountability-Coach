@@ -58,6 +58,12 @@ assert.match(androidApi, /CHAT_READ_TIMEOUT_MS/, "Android chat must have an endp
 assert.match(androidApi, /\/alarms\/reconcile/, "Android must confirm scheduling and cancellations");
 assert.match(androidApi, /reconcile=true/, "Android pending fetch must opt into the reconciliation envelope");
 assert.match(androidApi, /limit=200/, "Android must drain a 61-alarm generation in one fetch");
+const androidWorker = await read("apps/android/app/src/main/java/com/mehulhere/antirot/AlarmSyncWorker.java");
+for (const client of [swiftApi, androidApi]) {
+    assert.match(client, /cancellationsOnly/, "clients must be able to cancel without leasing jobs when permission is missing");
+}
+assert.match(androidWorker, /synchronized \(SYNC_LOCK\)[\s\S]*fetchPendingAlarms\(scheduler\.canScheduleAlarms\(\)\)[\s\S]*api\.reconcileAlarms/u,
+    "periodic and immediate polls must serialize scheduling through confirmation");
 assert.match(androidScheduler, /cancelSeries/, "Android must cancel obsolete local siblings");
 assert.match(androidMain, /reconcileAlarms/, "Android must reconcile after coach chat");
 assert.match(androidAlarmActivity, /reconcileAfterAction/, "Android alarm actions must immediately reconcile snooze replacement");

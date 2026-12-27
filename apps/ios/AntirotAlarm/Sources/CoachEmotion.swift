@@ -38,15 +38,13 @@ enum CoachEmotion: String, CaseIterable, Codable {
         self == .celebrating || self == .approving
     }
 
-    /// Quiet, monochrome-friendly accent used for the coach halo and gaze.
-    /// Stays within the Antirot palette: a single muted red accent plus
-    /// restrained neutrals, so the screen never turns into a dashboard.
+    /// Accent for the ring around the coach.
     var accentColor: Color {
         switch self {
         case .watching, .checkingClock, .silentWaiting:
             return .arTextSecondary
         case .thinking:
-            return .arAccentDim
+            return .arSky
         case .focused, .strict:
             return .arAccent
         case .impatient:
@@ -64,17 +62,17 @@ enum CoachEmotion: String, CaseIterable, Codable {
     /// is no fresh reply to display. Keeps the coach "present" at all times.
     var ambientOneLiner: String {
         switch self {
-        case .watching: return "Watching."
+        case .watching: return "I’m here when you’re ready."
         case .checkingClock: return "Checking the clock."
-        case .thinking: return "Thinking."
-        case .focused: return "Focused on you."
-        case .strict: return "Not impressed. Move."
-        case .impatient: return "I'm waiting."
-        case .approving: return "Good. Keep it."
-        case .disappointed: return "That's not it."
-        case .celebrating: return "That's the work."
-        case .silentWaiting: return "…"
-        case .neutralWatch, .thinkingDone: return "Watching."
+        case .thinking: return "Thinking…"
+        case .focused: return "One step at a time."
+        case .strict: return "Let’s take the next step."
+        case .impatient: return "Ready to pick this back up?"
+        case .approving: return "Keep going."
+        case .disappointed: return "Let’s try another way."
+        case .celebrating: return "Nice work."
+        case .silentWaiting: return "Take your time."
+        case .neutralWatch, .thinkingDone: return "I’m here when you’re ready."
         }
     }
 }

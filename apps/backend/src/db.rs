@@ -77,6 +77,21 @@ fn migration_plan(existing_schema: bool, applied: &[i64]) -> Vec<MigrationAction
         .collect()
 }
 
+// Mutations lock the account before its memory, runtime state and alarm rows.
+// NO KEY UPDATE is compatible with foreign-key checks from other transactions.
+pub(crate) async fn lock_account<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    user_id: &str,
+) -> Result<(), tokio_postgres::Error> {
+    client
+        .query_one(
+            "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE",
+            &[&user_id],
+        )
+        .await?;
+    Ok(())
+}
+
 pub async fn create_pool(database_url: &str) -> Result<Pool> {
     let pg_config: PgConfig = database_url
         .parse()

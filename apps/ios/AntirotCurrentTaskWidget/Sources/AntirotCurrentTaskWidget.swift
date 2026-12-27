@@ -12,7 +12,7 @@ struct CurrentTaskProvider: TimelineProvider {
             date: Date(),
             snapshot: CurrentTaskSnapshot(
                 title: "Fix auth bugs",
-                subtitle: "You said this matters. Prove it.",
+                subtitle: "Start with one failing test.",
                 mode: "working",
                 dueAt: Date().addingTimeInterval(45 * 60)
             )
@@ -34,14 +34,7 @@ struct CurrentTaskWidgetView: View {
     let entry: CurrentTaskEntry
 
     private var modeColor: Color {
-        switch entry.snapshot.mode.lowercased() {
-        case "working", "routine":
-            return Color(red: 0.894, green: 0.357, blue: 0.173)
-        case "idle":
-            return Color(red: 0.690, green: 0.663, blue: 0.607)
-        default:
-            return Color(red: 0.894, green: 0.357, blue: 0.173)
-        }
+        entry.snapshot.mode.lowercased() == "idle" ? .arTextSecondary : .arAccent
     }
 
     var body: some View {
@@ -56,18 +49,18 @@ struct CurrentTaskWidgetView: View {
 
                 Text(entry.snapshot.updatedAt, style: .time)
                     .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(Color(red: 0.714, green: 0.678, blue: 0.651))
+                    .foregroundStyle(Color.arTextSecondary)
             }
 
             Text(entry.snapshot.title)
                 .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(Color(red: 0.961, green: 0.945, blue: 0.925))
+                .foregroundStyle(Color.arTextPrimary)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
 
             Text(entry.snapshot.subtitle)
                 .font(.system(size: 11))
-                .foregroundStyle(Color(red: 0.714, green: 0.678, blue: 0.651))
+                .foregroundStyle(Color.arTextSecondary)
                 .lineLimit(2)
 
             Spacer(minLength: 0)
@@ -83,7 +76,7 @@ struct CurrentTaskWidgetView: View {
             }
         }
         .containerBackground(for: .widget) {
-            Color(red: 0.031, green: 0.031, blue: 0.027)
+            Color.arBg
         }
     }
 }

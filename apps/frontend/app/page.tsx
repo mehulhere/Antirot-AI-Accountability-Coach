@@ -1,14 +1,10 @@
 "use client";
 
 import {
-    Check,
     ChevronRight,
     ClipboardList,
-    Coffee,
     Loader2,
     Mic,
-    Moon,
-    Play,
     RefreshCw,
     Send,
     Square,
@@ -40,7 +36,7 @@ type ChatMessage = {
     id: string;
     role: Role;
     text: string;
-    at: string;
+    at: Date | null;
     audioUrl?: string;
     audioSeconds?: number;
 };
@@ -50,33 +46,25 @@ const initialMessages: ChatMessage[] = [
         id: "welcome",
         role: "system",
         text: "Antirot Lab is ready. Start the backend, then use voice, chat, or direct state actions.",
-        at: "ready"
+        at: null
     }
 ];
 
 type RuntimeState = {
     state: string;
-    sourceTool: string;
+    sourceTool: string | null;
     metadata: string;
 };
 
-type AlarmCount = {
-    kind: string;
-    severity: string;
-    count: number;
-};
-
 type Snapshot = {
-    ok: boolean;
-    userId: string;
-    deviceId: string;
     runtimeState: RuntimeState | null;
-    alarmCounts: AlarmCount[];
+    todayWorkLogKey?: string;
 };
 
 type PendingAlarm = {
     id: string;
     kind: string;
+    seriesId?: string;
     severity: string;
     title?: string;
     message?: string;
@@ -88,32 +76,6 @@ type MemoryResponse = {
     content: string;
     updatedAt?: string;
 };
-
-type ContextReport = {
-    ok: boolean;
-    userId: string;
-    report: {
-        provider: string;
-        model: string;
-        systemPromptChars: number;
-        toolCount: number;
-        memory: {
-            totalRawChars: number;
-            totalInjectedChars: number;
-            totalMemoryBudgetChars: number;
-            truncatedSections: string[];
-        };
-    };
-    runtimeState?: RuntimeState | null;
-    sleepMetrics?: {
-        sleepSampleCount: number;
-        averageSleepHours?: number;
-        usualSleepHourLocal?: number;
-        usualWakeHourLocal?: number;
-    };
-};
-
-type ApiError = Error & { status?: number };
 
 type GoogleCredentialResponse = {
     credential?: string;
@@ -148,12 +110,8 @@ declare global {
     }
 }
 
-type LabAction = {
-    id: string;
+type SessionAction = {
     label: string;
-    icon: React.ReactNode;
-    tool: string;
-    args: Record<string, string | number | boolean | undefined>;
     message: string;
 };
 
@@ -161,12 +119,6 @@ type GoogleAuthBackendResponse = {
     deviceToken: string;
     deviceId: string;
     userId: string;
-};
-
-type QuickMessage = {
-    id: string;
-    label: string;
-    text: string;
 };
 
 type SpeechChunkItem = {
@@ -214,68 +166,29 @@ const memoryTabs = [
     { key: "work", label: "Work Log" }
 ];
 
-const quickMessages: QuickMessage[] = [
-    {
-        id: "ready-work",
-        label: "I am ready to work",
-        text: "I am ready to work. Start the task we just picked."
+const sessionActions: Partial<Record<RuntimeStateName, SessionAction>> = {
+    idle: {
+        label: "Start Work",
+        message: "I am ready to work. Start the task we just picked."
     },
-    {
-        id: "done",
+    working: {
         label: "Done",
-        text: "Done. I finished the current task. Ask me how much of it was actually productive before closing it."
-    },
-    {
-        id: "real-break",
-        label: "I need a real break",
-        text: "I need a real break. Help me choose the minimum honest break."
-    },
-    {
-        id: "awake",
-        label: "I am awake",
-        text: "I am awake. Log it and tell me the first specific move."
-    },
-    {
-        id: "movie-break",
-        label: "Movie break check",
-        text: "I want a 2 hour movie break because I deserve it. Please please."
+        message: "Done. I finished the current task. Ask me how much of it was actually productive before closing it."
     }
-];
-
-const quickMessagesByState: Record<RuntimeStateName, string[]> = {
-    onboarding: [],
-    idle: ["ready-work"],
-    working: ["done"],
-    break: [],
-    sleeping: [],
-    vacation: [],
-    unknown: []
 };
 
-const actionsByState: Record<RuntimeStateName, string[]> = {
-    onboarding: [],
-    idle: ["start-work"],
-    working: ["done"],
-    break: [],
-    sleeping: [],
-    vacation: [],
-    unknown: []
-};
-
-function nowLabel() {
-    return new Date().toLocaleTimeString([], {
+function timeLabel(date: Date | null) {
+    return date?.toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit"
-    });
+    }) ?? "ready";
 }
 
-function todayWorkKey() {
-    const today = new Date();
-    const year = today.getFullYear();
-    const month = String(today.getMonth() + 1).padStart(2, "0");
-    const date = String(today.getDate()).padStart(2, "0");
-    return `work_log_${year}_${month}_${date}`;
+class BackendError extends Error {
+    constructor(readonly status: number, body: unknown) {
+        super(`${status}: ${JSON.stringify(body).slice(0, 500)}`);
+    }
 }
 
 function runtimeStateName(state?: string): RuntimeStateName {
@@ -321,9 +234,7 @@ async function backendJson<T>(path: string, init: RequestInit = {}, authToken?: 
         body = { raw: text };
     }
     if (!response.ok) {
-        const error = new Error(`${response.status}: ${JSON.stringify(body).slice(0, 500)}`) as ApiError;
-        error.status = response.status;
-        throw error;
+        throw new BackendError(response.status, body);
     }
     return body as T;
 }
@@ -397,35 +308,6 @@ function reportWindowStartIso(now = new Date()) {
     return new Date(now.getTime() - REPORT_WINDOW_MS).toISOString();
 }
 
-function runtimeSnapshotForReport(value: Snapshot | null) {
-    if (!value) {
-        return null;
-    }
-    return {
-        ok: value.ok,
-        userId: value.userId,
-        deviceId: value.deviceId,
-        runtimeState: value.runtimeState
-    };
-}
-
-function diagnosticsForReport(value: ContextReport | null) {
-    if (!value) {
-        return null;
-    }
-    return {
-        ok: value.ok,
-        userId: value.userId,
-        provider: value.report.provider,
-        model: value.report.model,
-        systemPromptChars: value.report.systemPromptChars,
-        toolCount: value.report.toolCount,
-        memory: value.report.memory,
-        runtimeState: value.runtimeState ?? null,
-        sleepMetrics: value.sleepMetrics ?? null
-    };
-}
-
 function reportEventIsRedundant(event: ReportEvent) {
     return [
         "alarms.pending",
@@ -456,7 +338,6 @@ export default function AntirotLabPage() {
     const [pendingAlarms, setPendingAlarms] = useState<PendingAlarm[]>([]);
     const [memoryKey, setMemoryKey] = useState("tasks");
     const [memoryContent, setMemoryContent] = useState("Memory will load after the backend connects.");
-    const [diagnostics, setDiagnostics] = useState<ContextReport | null>(null);
     const [speechStatus, setSpeechStatus] = useState("VAD speech chunks ready.");
     const [lastError, setLastError] = useState("");
     const [googleStatus, setGoogleStatus] = useState("Google web sign-in not loaded.");
@@ -468,7 +349,6 @@ export default function AntirotLabPage() {
     // Collapsible side panel sections
     const [openSections, setOpenSections] = useState<Record<string, boolean>>({
         controls: true,
-        actions: true,
         memory: true,
         alarms: false,
         diagnostics: false,
@@ -479,6 +359,7 @@ export default function AntirotLabPage() {
     const googleButtonRef = useRef<HTMLDivElement | null>(null);
     const chatLogRef = useRef<HTMLDivElement | null>(null);
     const vadRef = useRef<MicVAD | null>(null);
+    const vadStreamRef = useRef<MediaStream | null>(null);
     const vadBufferRef = useRef<Float32Array[]>([]);
     const vadBufferSecondsRef = useRef(0);
     const vadFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -486,6 +367,18 @@ export default function AntirotLabPage() {
     const nextTranscriptSequenceRef = useRef(0);
     const pendingTranscriptResultsRef = useRef(new Map<number, SpeechTranscriptResult>());
     const speechInFlightRef = useRef(0);
+    const conversationRef = useRef<AbortController | null>(null);
+    const healthRequestRef = useRef<AbortController | null>(null);
+    const snapshotRequestRef = useRef(0);
+    const alarmRequestRef = useRef(0);
+    const memoryRequestRef = useRef(0);
+    const selectedMemoryRef = useRef("tasks");
+    const audioUrlsRef = useRef(new Set<string>());
+    const playbackRequestRef = useRef(0);
+    const playingAudioRef = useRef<HTMLAudioElement | null>(null);
+    const vadStartingRef = useRef(false);
+    const vadStoppingRef = useRef(false);
+    const vadHardStopRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const reportEventsRef = useRef<ReportEvent[]>([]);
     const memorySnapshotsRef = useRef(new Map<string, string>());
     const lastSnapshotRef = useRef<Snapshot | null>(null);
@@ -495,59 +388,7 @@ export default function AntirotLabPage() {
     const showNamePrompt = browserReady && testMode === "ok" && snapshot !== null
         && (!snapshot.runtimeState || stateName === "onboarding") && !namePromptSent;
 
-    const labActions = useMemo<LabAction[]>(
-        () => [
-            {
-                id: "start-work",
-                label: "Start Work",
-                icon: <Play size={14} />,
-                tool: "start_session",
-                args: { task_id: "Frontend lab validation", estimated_minutes: 25 },
-                message: "Start a 25 minute session for Frontend lab validation."
-            },
-            {
-                id: "extend-work",
-                label: "Extend",
-                icon: <RefreshCw size={14} />,
-                tool: "extend_session",
-                args: { extension_minutes: 10 },
-                message: "Extend my current session by 10 minutes."
-            },
-            {
-                id: "done",
-                label: "Done",
-                icon: <Check size={14} />,
-                tool: "end_session",
-                args: { actual_minutes: 25, productive_level: 80 },
-                message: "End my session. I worked 25 minutes at about 80 percent productivity."
-            },
-            {
-                id: "break",
-                label: "Break",
-                icon: <Coffee size={14} />,
-                tool: "start_break",
-                args: { duration_minutes: 10 },
-                message: "Start a 10 minute break."
-            },
-            {
-                id: "wake",
-                label: "Awake",
-                icon: <Moon size={14} />,
-                tool: "log_wake",
-                args: { sleep_quality: 4 },
-                message: "I am awake. Sleep quality was 4 out of 5."
-            },
-        ],
-        []
-    );
-    const visibleLabActions = useMemo(
-        () => labActions.filter((action) => actionsByState[stateName].includes(action.id)),
-        [labActions, stateName]
-    );
-    const visibleQuickMessages = useMemo(
-        () => quickMessages.filter((message) => quickMessagesByState[stateName].includes(message.id)),
-        [stateName]
-    );
+    const sessionAction = sessionActions[stateName];
     const visiblePendingAlarms = useMemo(
         () => collapsePendingAlarmsToNextReminder(pendingAlarms),
         [pendingAlarms]
@@ -556,7 +397,8 @@ export default function AntirotLabPage() {
     useEffect(() => {
         void bootLab();
         return () => {
-            void cleanupVad();
+            healthRequestRef.current?.abort();
+            retireConversation();
         };
     }, []);
 
@@ -598,7 +440,7 @@ export default function AntirotLabPage() {
                 text: "signin_with",
                 width: 260
             });
-            setGoogleStatus("Google button ready.");
+            setGoogleStatus((current) => current === "Google web sign-in not loaded." ? "Google button ready." : current);
         }
 
         if (window.google) {
@@ -626,12 +468,6 @@ export default function AntirotLabPage() {
 
         return () => script.removeEventListener("load", renderGoogleButton);
     }, [browserReady, openSections.google]);
-
-    useEffect(() => {
-        if (connection === "ok" && testMode === "ok") {
-            void loadMemory(memoryKey);
-        }
-    }, [connection, memoryKey, testMode]);
 
     useEffect(() => {
         const chatLog = chatLogRef.current;
@@ -662,11 +498,13 @@ export default function AntirotLabPage() {
         setGoogleResult(`Credential JWT received (${credential.length} chars).`);
         recordEvent("auth.google.token", `Google credential received (${credential.length} chars).`);
 
+        const signal = conversationSignal();
         try {
             const result = await backendJson<GoogleAuthBackendResponse>(
                 "/v1/auth/google",
                 {
                     method: "POST",
+                    signal,
                     body: JSON.stringify({
                         idToken: credential,
                         deviceId: `frontend-google-${crypto.randomUUID()}`,
@@ -678,6 +516,10 @@ export default function AntirotLabPage() {
                 },
                 ""
             );
+            if (signal.aborted) return;
+            clearConversation();
+            setMessages([...initialMessages]);
+            setMemoryContent("Loading memory…");
             window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, result.deviceId);
             window.localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, result.deviceToken);
             setLastError("");
@@ -687,6 +529,7 @@ export default function AntirotLabPage() {
             recordEvent("auth.google.success", "Backend Google login succeeded.");
             await refreshAll();
         } catch (error) {
+            if (signal.aborted) return;
             const message = error instanceof Error ? error.message : String(error);
             setGoogleStatus("Backend Google login failed.");
             setGoogleResult(message);
@@ -749,39 +592,91 @@ export default function AntirotLabPage() {
                 id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
                 role,
                 text,
-                at: nowLabel(),
+                at: new Date(),
                 ...extras
             }
         ]);
     }
 
 
-    async function resetBrowserConversation() {
-        recordEvent("button.resetConversation", "Reset browser conversation pressed.");
-        window.localStorage.removeItem(ONBOARDING_NAME_STORAGE_KEY);
-        window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
-        setMessages([...initialMessages]);
+    function conversationSignal() {
+        if (!conversationRef.current || conversationRef.current.signal.aborted) {
+            conversationRef.current = new AbortController();
+        }
+        return conversationRef.current.signal;
+    }
+
+    function retireConversation() {
+        conversationRef.current?.abort();
+        vadStreamRef.current?.getTracks().forEach((track) => track.stop());
+        vadStreamRef.current = null;
+        void cleanupVad().catch((error: unknown) => {
+            console.error("Antirot microphone cleanup failed.", error);
+        });
+        playingAudioRef.current?.pause();
+        playingAudioRef.current = null;
+        for (const url of audioUrlsRef.current) URL.revokeObjectURL(url);
+        audioUrlsRef.current.clear();
+    }
+
+    function clearConversation() {
+        retireConversation();
+        vadStartingRef.current = false;
+        vadStoppingRef.current = false;
+        vadBufferRef.current = [];
+        vadBufferSecondsRef.current = 0;
+        pendingTranscriptResultsRef.current.clear();
+        nextTranscriptSequenceRef.current = nextSpeechSequenceRef.current;
+        speechInFlightRef.current = 0;
+        reportEventsRef.current = [];
+        memorySnapshotsRef.current.clear();
+        lastSnapshotRef.current = null;
+        setSnapshot(null);
+        setPendingAlarms([]);
+        setBusy(false);
+        setRecording(false);
         setDraft("");
         setLastError("");
         setOnboardingName("");
         setNamePromptSent(false);
         setSpeechStatus("VAD speech chunks ready.");
-        setMemoryContent("Local conversation reset. Server memory was preserved.");
-        pendingTranscriptResultsRef.current.clear();
-        nextTranscriptSequenceRef.current = nextSpeechSequenceRef.current;
+        setIsReporting(false);
+        setReportStatus("Report captures the last 30 minutes.");
+        window.localStorage.removeItem(ONBOARDING_NAME_STORAGE_KEY);
+        window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
+    }
 
-        setSnapshot(null);
-        setTestMode("ok");
-        setMessages([
-            ...initialMessages,
-            {
-                id: `reset-${Date.now()}`,
-                role: "system",
-                text: "Browser conversation reset. Canonical backend memory was not modified.",
-                at: nowLabel()
+    async function labJson<T>(path: string, init: RequestInit, signal: AbortSignal): Promise<T> {
+        try {
+            return await backendJson<T>(path, { ...init, signal });
+        } catch (error) {
+            if (!signal.aborted && error instanceof BackendError && error.status === 401) {
+                window.localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
+                window.localStorage.removeItem(DEVICE_TOKEN_STORAGE_KEY);
+                clearConversation();
+                setTestMode("idle");
+                setMessages([...initialMessages]);
+                setMemoryContent("Sign in to load account memory.");
+                setGoogleStatus("Backend session expired.");
+                setGoogleResult("Sign in with Google to continue.");
+                setLastError("Your session expired. Sign in again to continue.");
             }
-        ]);
-        await refreshAll();
+            throw error;
+        }
+    }
+
+    async function resetBrowserConversation() {
+        clearConversation();
+        recordEvent("button.resetConversation", "Reset browser conversation pressed.");
+        setMemoryContent("Local conversation reset. Server memory was preserved.");
+        setMessages([...initialMessages, {
+            id: `reset-${Date.now()}`,
+            role: "system",
+            text: "Browser conversation reset. Canonical backend memory was not modified.",
+            at: new Date()
+        }]);
+        if (currentDeviceToken()) await refreshAll();
+        else setTestMode("idle");
     }
 
     function handleError(error: unknown, fallback: string) {
@@ -792,99 +687,128 @@ export default function AntirotLabPage() {
     }
 
     async function bootLab() {
+        healthRequestRef.current?.abort();
+        const request = new AbortController();
+        healthRequestRef.current = request;
+        const { signal } = request;
+        const session = conversationSignal();
         recordEvent("button.resetLab", "Reset lab / boot flow started.");
         setConnection("loading");
-        setTestMode("loading");
         setLastError("");
         try {
-            await backendJson<{ ok: boolean }>("/v1/health", { method: "GET" }, "");
+            await backendJson<{ ok: boolean }>("/v1/health", { method: "GET", signal }, "");
+            if (signal.aborted) return;
             setConnection("ok");
             recordEvent("backend.health", `Backend health online at ${BACKEND_URL}.`);
-            pushMessage("system", `Backend health is online at ${BACKEND_URL}.`);
         } catch (error) {
+            if (signal.aborted) return;
             setConnection("fail");
-            setTestMode("fail");
             handleError(error, "Backend health check failed");
             return;
         }
 
+        if (session.aborted) return;
         if (!currentDeviceToken()) {
+            setTestMode("idle");
             return;
         }
-        setTestMode("ok");
         await refreshAll();
     }
 
     async function refreshAll() {
-        await Promise.allSettled([loadSnapshot(), loadPendingAlarms(), loadMemory(memoryKey), loadDiagnostics()]);
+        const signal = conversationSignal();
+        if (!currentDeviceToken()) return;
+        loadDiagnostics();
+        await Promise.allSettled([
+            loadSnapshot(signal).then(() => {
+                if (!signal.aborted) return loadMemory(selectedMemoryRef.current, signal);
+            }),
+            loadPendingAlarms(signal)
+        ]);
     }
 
-    async function loadSnapshot() {
+    async function loadSnapshot(signal: AbortSignal) {
+        const request = ++snapshotRequestRef.current;
         try {
-            const state = await backendJson<{ runtimeState?: Snapshot["runtimeState"] }>("/v1/state");
-            const snapshot = { runtimeState: state.runtimeState } as Snapshot;
-            setSnapshot(snapshot);
-            trackSnapshotChange("state refresh", snapshot);
+            const next = await labJson<Snapshot>("/v1/state", {}, signal);
+            if (signal.aborted || request !== snapshotRequestRef.current) return;
+            setSnapshot(next);
+            setTestMode("ok");
+            trackSnapshotChange("state refresh", next);
         } catch (error) {
-            setSnapshot((current) => current);
+            if (signal.aborted || request !== snapshotRequestRef.current) return;
             recordFallback("runtime snapshot refresh failed", error, "the last known state remains visible");
         }
     }
 
-    async function loadPendingAlarms() {
+    async function loadPendingAlarms(signal: AbortSignal) {
+        const request = ++alarmRequestRef.current;
         try {
             const deviceId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
-            if (!deviceId) {
-                setPendingAlarms([]);
-                return;
-            }
-            const alarms = await backendJson<PendingAlarm[]>(
-                `/v1/alarms/pending?deviceId=${encodeURIComponent(deviceId)}`
+            if (!deviceId) return;
+            const alarms = await labJson<PendingAlarm[]>(
+                `/v1/alarms/pending?deviceId=${encodeURIComponent(deviceId)}&preview=true&limit=200`, {}, signal
             );
-            setPendingAlarms(alarms);
+            if (!signal.aborted && request === alarmRequestRef.current) setPendingAlarms(alarms);
         } catch (error) {
-            setPendingAlarms([]);
-            recordFallback("pending alarm refresh failed", error, "the alarm panel is empty until the next successful refresh");
+            if (signal.aborted || request !== alarmRequestRef.current) return;
+            recordFallback("pending alarm refresh failed", error, "the last known alarms remain visible");
         }
     }
 
-    async function loadMemory(key: string) {
-        const targetKey = key === "work" ? todayWorkKey() : key;
+    function memoryTargetKey(key: string) {
+        return key === "work" ? lastSnapshotRef.current?.todayWorkLogKey : key;
+    }
+
+    function selectMemory(key: string) {
+        if (key !== selectedMemoryRef.current) setMemoryContent("Loading memory…");
+        selectedMemoryRef.current = key;
         setMemoryKey(key);
+        void loadMemory(key, conversationSignal());
+    }
+
+    async function loadMemory(key: string, signal: AbortSignal) {
+        const request = ++memoryRequestRef.current;
+        const targetKey = memoryTargetKey(key);
+        if (!targetKey) {
+            setMemoryContent("Refresh the account state to load today’s work log.");
+            return;
+        }
+        const isCurrent = () => !signal.aborted && request === memoryRequestRef.current
+            && key === selectedMemoryRef.current;
         try {
-            const memory = await backendJson<MemoryResponse>(`/v1/memory/${encodeURIComponent(targetKey)}`);
+            const memory = await labJson<MemoryResponse>(`/v1/memory/${encodeURIComponent(targetKey)}`, {}, signal);
+            if (!isCurrent()) return;
             setMemoryContent(memory.content || "# Empty\n");
             trackMemoryObservation(targetKey, memory.content || "# Empty\n", "memory tab load");
         } catch (error) {
+            if (!isCurrent()) return;
             setMemoryContent(error instanceof Error ? `Could not load ${targetKey}: ${error.message}` : `Could not load ${targetKey}.`);
         }
     }
 
-    async function loadDiagnostics() {
-        setDiagnostics(null);
+    function loadDiagnostics() {
         recordEvent("diagnostics.disabled", "Admin prompt diagnostics are intentionally unavailable in browser code.");
     }
 
-    async function sendChat(text: string, visibleText?: string) {
+    async function sendChat(text: string, actionLabel?: string) {
         const trimmed = text.trim();
-        if (!trimmed || busy) {
+        if (!trimmed || busy || !currentDeviceToken()) {
             return;
         }
+        const signal = conversationSignal();
         const requestId = crypto.randomUUID();
-        const visible = visibleText === undefined ? trimmed : visibleText.trim();
+        const visible = actionLabel ?? trimmed;
         setBusy(true);
-        setDraft("");
-        if (visible) {
-            recordEvent("chat.send", "User sent chat to coach.", visible);
-            pushMessage("user", visible);
-        } else {
-            recordEvent("chat.send.hidden", "Hidden client onboarding message sent to coach.", trimmed);
-        }
+        if (!actionLabel) setDraft("");
+        recordEvent("chat.send", "User sent chat to coach.", visible);
+        pushMessage("user", visible);
         try {
-            const reply = await backendJson<{ ok: boolean; reply: string }>("/v1/chat", {
+            const reply = await labJson<{ ok: boolean; reply: string }>("/v1/chat", {
                 method: "POST",
                 body: JSON.stringify({ message: trimmed, requestId })
-            });
+            }, signal);
+            if (signal.aborted) return;
             recordEvent("llm.reply", "Coach LLM reply received.", reply.reply);
             pushMessage("coach", reply.reply);
             if (autoSpeak) {
@@ -892,9 +816,9 @@ export default function AntirotLabPage() {
             }
             await refreshAll();
         } catch (error) {
-            handleError(error, "Coach chat failed");
+            if (!signal.aborted) handleError(error, "Coach chat failed");
         } finally {
-            setBusy(false);
+            if (!signal.aborted) setBusy(false);
         }
     }
 
@@ -905,6 +829,7 @@ export default function AntirotLabPage() {
 
     async function submitOnboarding(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
+        const signal = conversationSignal();
         const name = onboardingName.trim();
         if (!name) {
             return;
@@ -914,60 +839,67 @@ export default function AntirotLabPage() {
         setBusy(true);
         try {
             const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-            const response = await backendJson<{ ok: boolean; name: string; timezone: string; reply: string }>("/v1/profile/onboarding", {
+            const response = await labJson<{ ok: boolean; name: string; timezone: string; reply: string }>("/v1/profile/onboarding", {
                 method: "POST",
                 body: JSON.stringify({ name, timezone })
-            });
+            }, signal);
+            if (signal.aborted) return;
             window.localStorage.setItem(ONBOARDING_NAME_SENT_STORAGE_KEY, "true");
             setNamePromptSent(true);
             pushMessage("coach", response.reply);
             await refreshAll();
         } catch (error) {
+            if (signal.aborted) return;
             window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
             setNamePromptSent(false);
             handleError(error, "Onboarding profile failed");
         } finally {
-            setBusy(false);
+            if (!signal.aborted) setBusy(false);
         }
     }
 
-    async function runTool(action: LabAction) {
-        recordEvent("button.stateAction", `${action.label} pressed.`, normalizeForReport({ tool: action.tool, args: action.args }));
+    async function sendStateAction(action: SessionAction) {
+        recordEvent("button.stateAction", `${action.label} pressed.`);
         await sendChat(action.message, action.label);
     }
 
     async function acknowledgeAlarm(alarmId: string, action: "ack" | "dismiss" | "snooze" | "clear") {
+        const signal = conversationSignal();
         recordEvent("button.alarmAction", `Alarm ${action} pressed for ${alarmId}.`);
         try {
             const deviceId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
             if (!deviceId) {
                 throw new Error("Sign in with Google to load the browser's alarm device ID.");
             }
-            await backendJson(`/v1/alarms/${encodeURIComponent(alarmId)}/${action}`, {
+            await labJson(`/v1/alarms/${encodeURIComponent(alarmId)}/${action}`, {
                 method: "POST",
                 body: JSON.stringify({
                     deviceId,
                     action,
                     at: new Date().toISOString()
                 })
-            });
-            await refreshAll();
+            }, signal);
+            if (!signal.aborted) await refreshAll();
         } catch (error) {
-            handleError(error, "Alarm action failed");
+            if (!signal.aborted) handleError(error, "Alarm action failed");
         }
     }
 
     async function startRecording() {
+        if (!currentDeviceToken() || vadStartingRef.current || vadRef.current) return;
+        const signal = conversationSignal();
         recordEvent("button.voiceStart", "Voice capture start pressed.");
         if (!navigator.mediaDevices?.getUserMedia) {
             handleError(new Error("Microphone capture is unavailable in this browser."), "Voice capture failed");
             return;
         }
+        vadStartingRef.current = true;
         try {
             clearVadFlushTimer();
             vadBufferRef.current = [];
             vadBufferSecondsRef.current = 0;
             const { MicVAD: BrowserMicVAD, utils } = await import("@ricky0123/vad-web");
+            if (signal.aborted) return;
             const vad = await BrowserMicVAD.new({
                 model: "v5",
                 baseAssetPath: "/vad/",
@@ -978,24 +910,46 @@ export default function AntirotLabPage() {
                 redemptionMs: 1800,
                 minSpeechMs: 1000,
                 submitUserSpeechOnPause: true,
+                getStream: async () => {
+                    const stream = await navigator.mediaDevices.getUserMedia({
+                        audio: { channelCount: 1, echoCancellation: true, autoGainControl: true, noiseSuppression: true }
+                    });
+                    if (signal.aborted) {
+                        stream.getTracks().forEach((track) => track.stop());
+                        throw new DOMException("Recording reset", "AbortError");
+                    }
+                    vadStreamRef.current = stream;
+                    return stream;
+                },
                 onSpeechStart: () => {
+                    if (signal.aborted) return;
                     clearVadFlushTimer();
+                    clearVadHardStop();
+                    const remainingSeconds = VAD_HARD_UPLOAD_SECONDS - vadBufferSecondsRef.current;
+                    vadHardStopRef.current = setTimeout(() => {
+                        if (!signal.aborted) void stopRecording("hard-limit");
+                    }, remainingSeconds * 1000);
                     setSpeechStatus("Listening: speech detected...");
                     recordEvent("voice.speechStart", "VAD detected speech.");
                 },
                 onSpeechRealStart: () => {
+                    if (signal.aborted) return;
                     setSpeechStatus("Capturing utterance...");
                     recordEvent("voice.realStart", "VAD confirmed real speech.");
                 },
                 onVADMisfire: () => {
+                    if (signal.aborted) return;
+                    clearVadHardStop();
                     setSpeechStatus("Ignored a very short voice blip.");
                     recordEvent("voice.misfire", "Ignored a very short voice blip.");
                 },
                 onSpeechEnd: (audio) => {
+                    if (signal.aborted) return;
+                    clearVadHardStop();
                     vadBufferRef.current.push(audio);
                     vadBufferSecondsRef.current += audio.length / VAD_SAMPLE_RATE;
                     const bufferedSeconds = vadBufferSecondsRef.current;
-                    if (bufferedSeconds >= VAD_HARD_UPLOAD_SECONDS || bufferedSeconds >= VAD_PREFERRED_UPLOAD_SECONDS) {
+                    if (bufferedSeconds >= VAD_PREFERRED_UPLOAD_SECONDS) {
                         recordEvent("voice.bufferFlush", `Flushing ${bufferedSeconds.toFixed(1)}s voice buffer by threshold.`);
                         void flushVadBuffer(utils.encodeWAV, "vad-threshold");
                     } else if (bufferedSeconds >= VAD_MIN_UPLOAD_SECONDS) {
@@ -1006,33 +960,62 @@ export default function AntirotLabPage() {
                     }
                 }
             });
+            if (signal.aborted) {
+                await vad.destroy();
+                return;
+            }
             vadRef.current = vad;
-            await vad.start();
             setRecording(true);
             setSpeechStatus("VAD listening. Speak naturally.");
             recordEvent("voice.started", "VAD voice capture started.");
         } catch (error) {
+            if (signal.aborted) return;
             await cleanupVad();
-            handleError(error, "Voice capture failed");
+            if (!signal.aborted) handleError(error, "Voice capture failed");
+        } finally {
+            if (!signal.aborted) vadStartingRef.current = false;
         }
     }
 
-    async function stopRecording() {
-        recordEvent("button.voiceStop", "Voice capture stop pressed.");
-        await cleanupVad();
-        await flushVadBufferFromPackage("manual-stop");
-        if (speechInFlightRef.current === 0) {
-            setSpeechStatus("VAD stopped.");
+    async function stopRecording(reason = "manual-stop") {
+        if (vadStoppingRef.current) return;
+        const signal = conversationSignal();
+        vadStoppingRef.current = true;
+        recordEvent("button.voiceStop", `Voice capture stopped (${reason}).`);
+        try {
+            await cleanupVad();
+            if (signal.aborted) return;
+            await flushVadBufferFromPackage(reason, signal);
+            if (signal.aborted) return;
+            if (speechInFlightRef.current === 0) setSpeechStatus("VAD stopped.");
+        } catch (error) {
+            if (!signal.aborted) handleError(error, "Voice capture failed");
+        } finally {
+            if (!signal.aborted) {
+                vadStoppingRef.current = false;
+                setRecording(false);
+            }
         }
-        setRecording(false);
     }
 
     async function cleanupVad() {
+        clearVadHardStop();
         clearVadFlushTimer();
-        if (vadRef.current) {
-            await vadRef.current.pause();
-            await vadRef.current.destroy();
-            vadRef.current = null;
+        const vad = vadRef.current;
+        const stream = vadStreamRef.current;
+        vadRef.current = null;
+        vadStreamRef.current = null;
+        try {
+            if (vad) await vad.destroy();
+        } finally {
+            stream?.getTracks().forEach((track) => track.stop());
+        }
+    }
+
+    function clearVadHardStop() {
+        if (vadHardStopRef.current !== null) {
+            clearTimeout(vadHardStopRef.current);
+            vadHardStopRef.current = null;
         }
     }
 
@@ -1050,12 +1033,10 @@ export default function AntirotLabPage() {
         }, VAD_SETTLED_SILENCE_MS);
     }
 
-    async function flushVadBufferFromPackage(reason: string) {
-        if (!vadBufferRef.current.length) {
-            return;
-        }
+    async function flushVadBufferFromPackage(reason: string, signal: AbortSignal) {
+        if (!vadBufferRef.current.length) return;
         const { utils } = await import("@ricky0123/vad-web");
-        await flushVadBuffer(utils.encodeWAV, reason);
+        if (!signal.aborted) await flushVadBuffer(utils.encodeWAV, reason);
     }
 
     async function flushVadBuffer(
@@ -1070,16 +1051,26 @@ export default function AntirotLabPage() {
         }
         vadBufferRef.current = [];
         vadBufferSecondsRef.current = 0;
+        if (seconds < VAD_MIN_UPLOAD_SECONDS) {
+            pushMessage("system", `Voice clip was too short. Record at least ${VAD_MIN_UPLOAD_SECONDS}s before sending.`);
+            return;
+        }
         const audio = concatFloat32(chunks);
-        const wav = encodeWAV(audio, 1, VAD_SAMPLE_RATE, 1, 16);
-        const blob = new Blob([wav], { type: "audio/wav" });
-        recordEvent("voice.chunk", `Captured ${seconds.toFixed(1)}s voice chunk.`, `reason=${reason}, samples=${audio.length}`);
-        pushMessage("user", "Voice message", {
-            audioUrl: URL.createObjectURL(blob),
-            audioSeconds: seconds
-        });
-        startSpeechTranscription({ blob, seconds, reason, sequence: nextSpeechSequenceRef.current });
-        nextSpeechSequenceRef.current += 1;
+        const maxSamples = VAD_HARD_UPLOAD_SECONDS * VAD_SAMPLE_RATE;
+        const segments = Math.ceil(audio.length / maxSamples);
+        const samplesPerSegment = Math.ceil(audio.length / segments);
+        for (let offset = 0; offset < audio.length; offset += samplesPerSegment) {
+            const segment = audio.subarray(offset, offset + samplesPerSegment);
+            const duration = segment.length / VAD_SAMPLE_RATE;
+            const wav = encodeWAV(segment, 1, VAD_SAMPLE_RATE, 1, 16);
+            const blob = new Blob([wav], { type: "audio/wav" });
+            const audioUrl = URL.createObjectURL(blob);
+            audioUrlsRef.current.add(audioUrl);
+            recordEvent("voice.chunk", `Captured ${duration.toFixed(1)}s voice chunk.`, `reason=${reason}, samples=${segment.length}`);
+            pushMessage("user", "Voice message", { audioUrl, audioSeconds: duration });
+            startSpeechTranscription({ blob, seconds: duration, reason, sequence: nextSpeechSequenceRef.current });
+            nextSpeechSequenceRef.current += 1;
+        }
     }
 
     function startSpeechTranscription(item: SpeechChunkItem) {
@@ -1127,19 +1118,22 @@ export default function AntirotLabPage() {
     }
 
     async function transcribeVadBlob({ blob, seconds, reason, sequence }: SpeechChunkItem) {
+        const signal = conversationSignal();
         try {
             const form = new FormData();
             form.append("file", blob, "voice-segment.wav");
-            const response = await backendJson<{ ok: boolean; text: string }>("/v1/speech/transcribe", {
+            const response = await labJson<{ ok: boolean; text: string }>("/v1/speech/transcribe", {
                 method: "POST",
                 body: form
-            });
+            }, signal);
+            if (signal.aborted) return;
             pendingTranscriptResultsRef.current.set(sequence, {
                 text: response.text.trim(),
                 seconds,
                 reason
             });
         } catch (error) {
+            if (signal.aborted) return;
             const message = error instanceof Error ? error.message : "Speech-to-text failed";
             setLastError(message);
             pendingTranscriptResultsRef.current.set(sequence, {
@@ -1149,8 +1143,10 @@ export default function AntirotLabPage() {
                 error: message
             });
         } finally {
-            speechInFlightRef.current = Math.max(0, speechInFlightRef.current - 1);
-            flushOrderedSpeechResults();
+            if (!signal.aborted) {
+                speechInFlightRef.current = Math.max(0, speechInFlightRef.current - 1);
+                flushOrderedSpeechResults();
+            }
         }
     }
 
@@ -1159,25 +1155,49 @@ export default function AntirotLabPage() {
         if (!clean) {
             return;
         }
+        const signal = conversationSignal();
+        const request = ++playbackRequestRef.current;
+        const isCurrent = () => !signal.aborted && request === playbackRequestRef.current;
         try {
-            const response = await backendJson<{ ok: boolean; audioBase64: string; contentType?: string }>("/v1/speech/synthesize", {
+            const response = await labJson<{ ok: boolean; audioBase64: string; contentType?: string }>("/v1/speech/synthesize", {
                 method: "POST",
                 body: JSON.stringify({ text: clean.slice(0, 1200) })
-            });
-            const audio = new Audio(`data:${response.contentType ?? "audio/mpeg"};base64,${response.audioBase64}`);
-            await audio.play();
-            recordEvent("speech.synthesize.success", `TTS playback started (${response.contentType ?? "audio/mpeg"}).`);
+            }, signal);
+            if (!isCurrent()) return;
+            await playAudio(`data:${response.contentType ?? "audio/mpeg"};base64,${response.audioBase64}`);
+            if (isCurrent()) recordEvent("speech.synthesize.success", `TTS playback started (${response.contentType ?? "audio/mpeg"}).`);
         } catch (error) {
-            handleError(error, "Text-to-speech failed");
+            if (isCurrent()) handleError(error, "Text-to-speech failed");
         }
     }
 
-    async function loadReportMemorySnapshots() {
+    function playAudio(url: string) {
+        playingAudioRef.current?.pause();
+        const audio = new Audio(url);
+        playingAudioRef.current = audio;
+        return audio.play();
+    }
+
+    async function playVoiceMessage(url: string) {
+        const signal = conversationSignal();
+        const request = ++playbackRequestRef.current;
+        try {
+            await playAudio(url);
+        } catch (error) {
+            if (!signal.aborted && request === playbackRequestRef.current) {
+                handleError(error, "Voice message playback failed");
+            }
+        }
+    }
+
+    async function loadReportMemorySnapshots(signal: AbortSignal) {
         const rows: ReportMemorySnapshot[] = [];
         for (const tab of memoryTabs) {
-            const key = tab.key === "work" ? todayWorkKey() : tab.key;
+            const key = memoryTargetKey(tab.key);
+            if (!key) continue;
             try {
-                const memory = await backendJson<MemoryResponse>(`/v1/memory/${encodeURIComponent(key)}`);
+                const memory = await labJson<MemoryResponse>(`/v1/memory/${encodeURIComponent(key)}`, {}, signal);
+                if (signal.aborted) break;
                 const content = memory.content || "# Empty\n";
                 const previous = memorySnapshotsRef.current.get(key);
                 const summary = previous === undefined
@@ -1193,6 +1213,7 @@ export default function AntirotLabPage() {
                 });
                 trackMemoryObservation(key, content, "report capture");
             } catch (error) {
+                if (signal.aborted) break;
                 rows.push({
                     key,
                     content: error instanceof Error ? `Could not load ${key}: ${error.message}` : `Could not load ${key}.`,
@@ -1215,9 +1236,12 @@ export default function AntirotLabPage() {
             ].filter(Boolean).join("\n")).join("\n\n")
             : "No non-chat state/action/error events were recorded in this 30-minute window.";
 
-        const chatLines = messages.length
-            ? messages.map((message, index) => [
-                `### ${index + 1}. ${message.role} / ${message.at}`,
+        const recentMessages = messages.filter(({ at }) =>
+            at && at.getTime() >= now.getTime() - REPORT_WINDOW_MS && at <= now
+        );
+        const chatLines = recentMessages.length
+            ? recentMessages.map((message, index) => [
+                `### ${index + 1}. ${message.role} / ${timeLabel(message.at)}`,
                 message.audioUrl
                     ? `Voice message${message.audioSeconds ? ` (${message.audioSeconds.toFixed(1)}s)` : ""}`
                     : message.text
@@ -1247,12 +1271,12 @@ export default function AntirotLabPage() {
             "",
             "## Current Runtime State",
             "```json",
-            normalizeForReport(runtimeSnapshotForReport(snapshot)),
+            normalizeForReport(snapshot),
             "```",
             "",
             "## Backend Diagnostics Summary",
             "```json",
-            normalizeForReport(diagnosticsForReport(diagnostics)),
+            "null",
             "```",
             "",
             "## Browser Chat Messages",
@@ -1293,17 +1317,19 @@ export default function AntirotLabPage() {
         if (isReporting) {
             return;
         }
+        const signal = conversationSignal();
         const startedAt = new Date();
         recordEvent("button.report", "Report button pressed.");
         setIsReporting(true);
         setReportStatus("Building report...");
         try {
             const windowStart = reportWindowStartIso(startedAt);
-            const memoryRows = await loadReportMemorySnapshots();
-            const windowEvents = reportEventsRef.current.filter((event) => new Date(event.at).getTime() >= startedAt.getTime() - REPORT_WINDOW_MS);
+            const memoryRows = await loadReportMemorySnapshots(signal);
+            if (signal.aborted) return;
+            const windowEvents = reportEventsRef.current.filter(({ at }) => at >= windowStart && at <= startedAt.toISOString());
             const reportMarkdown = buildReportMarkdown(windowEvents, memoryRows, startedAt);
             setReportStatus("Saving report to backend...");
-            const saved = await backendJson<CreateReportResponse>("/v1/reports", {
+            const saved = await labJson<CreateReportResponse>("/v1/reports", {
                 method: "POST",
                 body: JSON.stringify({
                     deviceId: window.localStorage.getItem(DEVICE_ID_STORAGE_KEY),
@@ -1318,27 +1344,31 @@ export default function AntirotLabPage() {
                         detail
                     }))
                 })
-            });
+            }, signal);
 
+            if (signal.aborted) return;
             setReportStatus("Copying report to clipboard...");
             try {
                 await copyTextToClipboard(reportMarkdown);
+                if (signal.aborted) return;
                 recordEvent("report.saved", `Report saved and copied. id=${saved.reportId}`);
                 setReportStatus(`Report copied and saved: ${saved.reportId}`);
                 pushMessage("system", `Report copied to clipboard and saved as ${saved.reportId}.`);
             } catch (clipboardError) {
+                if (signal.aborted) return;
                 const copyMessage = clipboardError instanceof Error ? clipboardError.message : "Clipboard copy failed.";
                 recordEvent("report.copyFailed", `Report saved but clipboard copy failed. id=${saved.reportId}`, copyMessage);
                 setReportStatus(`Report saved as ${saved.reportId}, but clipboard copy failed.`);
                 pushMessage("system", `Report saved as ${saved.reportId}, but clipboard copy failed: ${copyMessage}`);
             }
         } catch (error) {
+            if (signal.aborted) return;
             const message = error instanceof Error ? error.message : "Report failed";
             recordEvent("report.failed", `Report failed: ${message}`);
             setReportStatus(`Report failed: ${message}`);
             handleError(error, "Report failed");
         } finally {
-            setIsReporting(false);
+            if (!signal.aborted) setIsReporting(false);
         }
     }
 
@@ -1420,10 +1450,7 @@ export default function AntirotLabPage() {
                                         <button
                                             className="message-audio-btn"
                                             type="button"
-                                            onClick={() => {
-                                                const audio = new Audio(message.audioUrl);
-                                                void audio.play();
-                                            }}
+                                            onClick={() => message.audioUrl && void playVoiceMessage(message.audioUrl)}
                                         >
                                             <Volume2 size={14} />
                                             Voice ({message.audioSeconds ? `${message.audioSeconds.toFixed(1)}s` : "audio"})
@@ -1433,25 +1460,22 @@ export default function AntirotLabPage() {
                                     <p>{message.text}</p>
                                 )}
                                 <span className="message-time">
-                                    {message.role === "coach" ? "Antirot" : message.role} · {message.at}
+                                    {message.role === "coach" ? "Antirot" : message.role} · {timeLabel(message.at)}
                                 </span>
                             </div>
                         ))}
                     </div>
 
-                    {visibleQuickMessages.length > 0 ? (
+                    {sessionAction ? (
                         <div className="quick-actions">
-                            {visibleQuickMessages.map((message) => (
-                                <button
-                                    className="quick-chip"
-                                    key={message.id}
-                                    type="button"
-                                    onClick={() => void sendChat(message.text)}
-                                    disabled={busy}
-                                >
-                                    {message.label}
-                                </button>
-                            ))}
+                            <button
+                                className="quick-chip"
+                                type="button"
+                                onClick={() => void sendStateAction(sessionAction)}
+                                disabled={busy || testMode !== "ok"}
+                            >
+                                {sessionAction.label}
+                            </button>
                         </div>
                     ) : null}
 
@@ -1464,6 +1488,7 @@ export default function AntirotLabPage() {
                             className={`composer-mic${recording ? " recording" : ""}`}
                             type="button"
                             onClick={() => void (recording ? stopRecording() : startRecording())}
+                            disabled={testMode !== "ok"}
                             aria-label={recording ? "Stop recording" : "Start recording"}
                         >
                             {recording ? <Square size={20} /> : <Mic size={20} />}
@@ -1477,7 +1502,7 @@ export default function AntirotLabPage() {
                         <button
                             className="composer-send"
                             type="submit"
-                            disabled={busy || !draft.trim()}
+                            disabled={testMode !== "ok" || busy || !draft.trim()}
                         >
                             {busy ? <Loader2 className="spinner" size={16} /> : <Send size={16} />}
                         </button>
@@ -1522,35 +1547,6 @@ export default function AntirotLabPage() {
                         ) : null}
                     </div>
 
-                    {/* State Actions */}
-                    <div className="panel-section">
-                        <div className="panel-section-header" onClick={() => toggleSection("actions")}>
-                            <h3>State Actions</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.actions ? " open" : ""}`} />
-                        </div>
-                        {openSections.actions ? (
-                            <div className="panel-section-body">
-                                <div className="action-grid">
-                                    {visibleLabActions.map((action) => (
-                                        <button
-                                            className="action-btn"
-                                            key={action.id}
-                                            type="button"
-                                            disabled={busy || testMode !== "ok"}
-                                            onClick={() => void runTool(action)}
-                                        >
-                                            {action.icon}
-                                            {action.label}
-                                        </button>
-                                    ))}
-                                    {visibleLabActions.length === 0 ? (
-                                        <p className="empty">No direct actions for this state.</p>
-                                    ) : null}
-                                </div>
-                            </div>
-                        ) : null}
-                    </div>
-
                     {/* Memory */}
                     <div className="panel-section">
                         <div className="panel-section-header" onClick={() => toggleSection("memory")}>
@@ -1565,7 +1561,8 @@ export default function AntirotLabPage() {
                                             className={`memory-tab${memoryKey === tab.key ? " active" : ""}`}
                                             key={tab.key}
                                             type="button"
-                                            onClick={() => void loadMemory(tab.key)}
+                                            disabled={testMode !== "ok"}
+                                            onClick={() => selectMemory(tab.key)}
                                         >
                                             {tab.label}
                                         </button>
@@ -1623,34 +1620,12 @@ export default function AntirotLabPage() {
                                         <div className="diag-label">Source</div>
                                         <div className="diag-value">{stateSource}</div>
                                     </div>
-                                    <div className="diag-item">
-                                        <div className="diag-label">Provider</div>
-                                        <div className="diag-value">{diagnostics ? `${diagnostics.report.provider}` : "-"}</div>
-                                    </div>
-                                    <div className="diag-item">
-                                        <div className="diag-label">Model</div>
-                                        <div className="diag-value">{diagnostics?.report.model ?? "-"}</div>
-                                    </div>
-                                    <div className="diag-item">
-                                        <div className="diag-label">Prompt</div>
-                                        <div className="diag-value">{diagnostics?.report.systemPromptChars ?? "-"}</div>
-                                    </div>
-                                    <div className="diag-item">
-                                        <div className="diag-label">Tools</div>
-                                        <div className="diag-value">{diagnostics?.report.toolCount ?? "-"}</div>
-                                    </div>
-                                    <div className="diag-item">
-                                        <div className="diag-label">Memory</div>
-                                        <div className="diag-value">
-                                            {diagnostics
-                                                ? `${diagnostics.report.memory.totalInjectedChars}/${diagnostics.report.memory.totalMemoryBudgetChars}`
-                                                : "-"}
+                                    {["Provider", "Model", "Prompt", "Tools", "Memory", "Sleep"].map((label) => (
+                                        <div className="diag-item" key={label}>
+                                            <div className="diag-label">{label}</div>
+                                            <div className="diag-value">-</div>
                                         </div>
-                                    </div>
-                                    <div className="diag-item">
-                                        <div className="diag-label">Sleep</div>
-                                        <div className="diag-value">{diagnostics?.sleepMetrics?.sleepSampleCount ?? "-"}</div>
-                                    </div>
+                                    ))}
                                 </div>
                             </div>
                         ) : null}
@@ -1686,7 +1661,7 @@ export default function AntirotLabPage() {
                                     <button
                                         className="primary-btn"
                                         type="button"
-                                        disabled={isReporting}
+                                        disabled={testMode !== "ok" || isReporting}
                                         onClick={() => void createReport()}
                                     >
                                         {isReporting ? <Loader2 className="spinner" size={14} /> : <ClipboardList size={14} />}
@@ -1718,6 +1693,7 @@ function collapsePendingAlarmsToNextReminder(alarms: PendingAlarm[]) {
 }
 
 function alarmReminderKey(alarm: PendingAlarm) {
+    if (alarm.seriesId) return alarm.seriesId;
     return [
         alarm.kind,
         alarm.title ?? "",

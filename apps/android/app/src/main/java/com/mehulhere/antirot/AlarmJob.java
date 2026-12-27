@@ -6,6 +6,7 @@ import org.json.JSONObject;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.UUID;
 
 public class AlarmJob {
     public static final Set<String> KNOWN_KINDS = new HashSet<>(Arrays.asList(
@@ -21,6 +22,7 @@ public class AlarmJob {
     public final String title;
     public final String message;
     public final long fireAtMillis;
+    public final long expiresAtMillis;
     public final boolean requiresAcknowledgement;
 
     public AlarmJob(
@@ -35,6 +37,15 @@ public class AlarmJob {
             long fireAtMillis,
             boolean requiresAcknowledgement
     ) {
+        this(id, kind, seriesId, generation, deliveryToken, severity, title, message,
+                fireAtMillis, requiresAcknowledgement, Long.MAX_VALUE);
+    }
+
+    public AlarmJob(
+            String id, String kind, String seriesId, long generation, String deliveryToken,
+            String severity, String title, String message, long fireAtMillis,
+            boolean requiresAcknowledgement, long expiresAtMillis
+    ) {
         this.id = id;
         this.kind = kind;
         this.seriesId = seriesId;
@@ -44,6 +55,7 @@ public class AlarmJob {
         this.title = title;
         this.message = message;
         this.fireAtMillis = fireAtMillis;
+        this.expiresAtMillis = expiresAtMillis;
         this.requiresAcknowledgement = requiresAcknowledgement;
     }
 
@@ -61,8 +73,9 @@ public class AlarmJob {
 
     public static AlarmJob test(String severity) {
         boolean loud = "loud".equals(severity) || "urgent".equals(severity);
+        long fireAt = System.currentTimeMillis() + 5_000L;
         return new AlarmJob(
-                "local-test-" + System.currentTimeMillis(),
+                "local-test-" + UUID.randomUUID(),
                 "test",
                 "local-test",
                 1L,
@@ -70,9 +83,34 @@ public class AlarmJob {
                 severity,
                 loud ? "Antirot loud test" : "Antirot test",
                 loud ? "Loud test. Enough disappearing." : "Normal alarm test. Wake up, champ.",
-                System.currentTimeMillis() + 5_000L,
-                true
+                fireAt,
+                true,
+                fireAt + 5 * 60_000L
         );
+    }
+
+    public boolean isLocalTest() {
+        return "test".equals(kind) && id != null && id.startsWith("local-test-");
+    }
+
+    public AlarmJob localSnooze(int minutes) {
+        long fireAt = System.currentTimeMillis() + minutes * 60_000L;
+        return new AlarmJob("local-test-" + UUID.randomUUID(), kind, seriesId, generation + 1L,
+                null, severity, title, message, fireAt, requiresAcknowledgement, fireAt + 5 * 60_000L);
+    }
+
+    public JSONObject toLocalJson() throws JSONException {
+        return new JSONObject()
+                .put("id", id)
+                .put("kind", kind)
+                .put("seriesId", seriesId)
+                .put("generation", generation)
+                .put("severity", severity)
+                .put("title", title)
+                .put("message", message)
+                .put("fireAtMillis", fireAtMillis)
+                .put("expiresAtMillis", expiresAtMillis)
+                .put("requiresAcknowledgement", requiresAcknowledgement);
     }
 
     public static AlarmJob fromJson(JSONObject json) throws JSONException {
@@ -81,12 +119,13 @@ public class AlarmJob {
                 json.optString("kind", "test"),
                 json.optString("seriesId", json.getString("id")),
                 json.optLong("generation", 1L),
-                json.optString("deliveryToken", null),
+                json.isNull("deliveryToken") ? null : json.getString("deliveryToken"),
                 json.optString("severity", "normal"),
                 json.optString("title", "Antirot"),
                 json.optString("message", "Come back. Enough vanishing."),
-                IsoDates.parse(json.optString("fireAt"), System.currentTimeMillis() + 5_000L),
-                json.optBoolean("requiresAcknowledgement", true)
+                json.optLong("fireAtMillis", IsoDates.parse(json.optString("fireAt"), System.currentTimeMillis() + 5_000L)),
+                json.optBoolean("requiresAcknowledgement", true),
+                json.optLong("expiresAtMillis", IsoDates.parse(json.optString("expiresAt"), Long.MAX_VALUE))
         );
     }
 }

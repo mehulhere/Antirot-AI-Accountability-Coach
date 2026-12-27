@@ -112,13 +112,14 @@ struct APIClient {
         )
     }
 
-    func fetchPendingAlarms(deviceId: String) async throws -> PendingAlarmsResponse {
+    func fetchPendingAlarms(deviceId: String, cancellationsOnly: Bool = false) async throws -> PendingAlarmsResponse {
         let baseURL = effectiveBaseURL()
         var components = URLComponents(url: try Self.endpointURL(baseURL: baseURL, path: "/v1/alarms/pending"), resolvingAgainstBaseURL: false)
         components?.queryItems = [
             URLQueryItem(name: "deviceId", value: deviceId),
             URLQueryItem(name: "reconcile", value: "true"),
-            URLQueryItem(name: "limit", value: "200")
+            URLQueryItem(name: "limit", value: "200"),
+            URLQueryItem(name: "cancellationsOnly", value: String(cancellationsOnly))
         ]
         guard let url = components?.url else { throw APIError.missingServerURL }
         var request = URLRequest(url: url)
@@ -146,12 +147,14 @@ struct APIClient {
 
     func acknowledge(alarmId: String, deviceId: String, action: String, minutes: Int? = nil) async throws -> AlarmActionResponse {
         let payload = AlarmActionRequest(deviceId: deviceId, action: action, at: Date(), minutes: minutes)
-        return try await send(
+        let result = try await send(
             path: "/v1/alarms/\(alarmId)/\(action)",
             method: "POST",
             body: payload,
             response: AlarmActionResponse.self
         )
+        SharedTaskStore.clearCancelledSeries(result.cancelledSeriesIds)
+        return result
     }
 
     func chat(message: String, requestId: String = UUID().uuidString) async throws -> ChatCoachResponse {

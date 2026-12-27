@@ -380,58 +380,25 @@ struct CoachQuickAction: Identifiable, Equatable {
     var title: String
     var systemImage: String
     var message: String
-    var fillsDraft: Bool = false
 
-    static let primary: [CoachQuickAction] = [
-        CoachQuickAction(
-            id: "start_working",
-            title: "I am ready to work",
-            systemImage: "play.fill",
-            message: "I am ready to work. Start the task we just picked."
-        ),
-        CoachQuickAction(
-            id: "done",
-            title: "Done",
-            systemImage: "checkmark",
-            message: "Done. I finished the current task. Ask me how much of it was actually productive before closing it."
-        ),
-        CoachQuickAction(
-            id: "need_break",
-            title: "I need a real break",
-            systemImage: "pause.fill",
-            message: "I need a real break. Help me choose the minimum honest break."
-        ),
-        CoachQuickAction(
-            id: "wake_up",
-            title: "I am awake",
-            systemImage: "sun.max.fill",
-            message: "I am awake. Log it and tell me the first specific move."
-        ),
-        CoachQuickAction(
-            id: "movie_break",
-            title: "Movie break check",
-            systemImage: "film.fill",
-            message: "I want a 2 hour movie break because I deserve it. Please please."
-        )
-    ]
+    private static let start = CoachQuickAction(
+        id: "start_working",
+        title: "I am ready to work",
+        systemImage: "play.fill",
+        message: "I am ready to work. Start the task we just picked."
+    )
+    private static let done = CoachQuickAction(
+        id: "done",
+        title: "Done",
+        systemImage: "checkmark",
+        message: "Done. I finished the current task. Ask me how much of it was actually productive before closing it."
+    )
 
-    static func primary(for runtimeState: String, at date: Date = Date()) -> [CoachQuickAction] {
-        let byId = Dictionary(uniqueKeysWithValues: primary.map { ($0.id, $0) })
-        let ids: [String]
+    static func primary(for runtimeState: String) -> [CoachQuickAction] {
         switch runtimeState.lowercased() {
-        case "onboarding":
-            ids = []
-        case "idle":
-            ids = ["start_working"]
-        case "working":
-            ids = ["done"]
-        case "break", "sleeping", "vacation", "unknown":
-            ids = []
-        default:
-            ids = []
-        }
-        return ids.compactMap { id in
-            byId[id]
+        case "idle": return [start]
+        case "working": return [done]
+        default: return []
         }
     }
 }

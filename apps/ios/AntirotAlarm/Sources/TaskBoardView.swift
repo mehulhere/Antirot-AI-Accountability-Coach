@@ -10,8 +10,9 @@ struct TaskBoardView: View {
     @State private var liveTasks: [TaskBoardItem] = []
     @State private var pendingTasks: [TaskBoardItem] = []
     @State private var doneTasks: [TaskBoardItem] = []
-    @State private var statusText = "Loading tasks..."
+    @State private var loadError: String?
     @State private var isLoading = false
+    @State private var loadRevision = 0
     @State private var selectedScope: TaskScope = .inProgress
 
     private var client: APIClient {
@@ -24,6 +25,12 @@ struct TaskBoardView: View {
             subtitle: "Execute. No drift.",
             icon: "line.3.horizontal.decrease"
         ) {
+            if let loadError {
+                Text(loadError)
+                    .foregroundStyle(Color.arDanger)
+                Button("Retry") { Task { await loadTasks() } }
+                    .disabled(isLoading)
+            }
             taskScopePicker
             taskOverviewStrip
             priorityTask
@@ -72,7 +79,7 @@ struct TaskBoardView: View {
     private var taskOverviewStrip: some View {
         HStack(spacing: 18) {
             taskOverviewMetric(value: "\(liveTasks.count)", label: "Live", tint: .arAccent)
-            taskOverviewMetric(value: "\(pendingTasks.count)", label: "Pending", tint: .arAmber)
+            taskOverviewMetric(value: "\(pendingTasks.count)", label: "Pending", tint: .arSky)
             taskOverviewMetric(value: "\(doneTasks.count)", label: "Done", tint: .arSuccess)
             Spacer(minLength: 0)
         }
@@ -255,8 +262,10 @@ struct TaskBoardView: View {
 
     @MainActor
     private func loadTasks() async {
+        loadRevision += 1
+        let revision = loadRevision
         isLoading = true
-        defer { isLoading = false }
+        defer { if revision == loadRevision { isLoading = false } }
 
         do {
             async let tasksResponse = client.fetchMemory(key: "tasks")
@@ -266,11 +275,12 @@ struct TaskBoardView: View {
             let workLogKey = state.todayWorkLogKey ?? TaskBoardParser.todayWorkLogKey()
             async let workLogResponse = client.fetchMemory(key: workLogKey)
             let tasks = try await tasksResponse
-            let workLog = try? await workLogResponse
+            let workLog = try await workLogResponse
 
+            guard !Task.isCancelled, revision == loadRevision else { return }
             let parsed = TaskBoardParser.parse(
                 tasksMarkdown: tasks.content,
-                workLogMarkdown: workLog?.content ?? "",
+                workLogMarkdown: workLog.content,
                 runtimeState: state.runtimeState?.state ?? coach.runtimeState,
                 runtimeMetadata: state.runtimeState?.metadata ?? coach.runtimeMetadata
             )
@@ -278,18 +288,10 @@ struct TaskBoardView: View {
             liveTasks = parsed.live
             pendingTasks = parsed.pending
             doneTasks = parsed.done
-            statusText = "Live \(liveTasks.count) | Pending \(pendingTasks.count) | Done \(doneTasks.count)"
+            loadError = nil
         } catch {
-            let parsed = TaskBoardParser.parse(
-                tasksMarkdown: "",
-                workLogMarkdown: "",
-                runtimeState: coach.runtimeState,
-                runtimeMetadata: coach.runtimeMetadata
-            )
-            liveTasks = parsed.live
-            pendingTasks = parsed.pending
-            doneTasks = parsed.done
-            statusText = "Task load failed: \(error.localizedDescription)"
+            guard !Task.isCancelled, revision == loadRevision else { return }
+            loadError = "Could not refresh tasks. \(error.localizedDescription)"
         }
     }
 }
@@ -408,13 +410,23 @@ enum TaskBoardParser {
             }
         }
 
+        func taskKey(_ title: String) -> String {
+            title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").lowercased()
+        }
         let live = liveTask(runtimeState: runtimeState, runtimeMetadata: runtimeMetadata)
-        done.append(contentsOf: completedWorkLogItems(workLogMarkdown))
+        if let live {
+            pending.removeAll { taskKey($0.title) == taskKey(live.title) }
+        }
+        let sessions = completedWorkLogItems(workLogMarkdown)
+        // Keep every recorded session for totals, but avoid an extra checkbox row for the same work.
+        let recordedTitles = Set(sessions.map { taskKey($0.title) })
+        done.removeAll { recordedTitles.contains(taskKey($0.title)) }
+        done.append(contentsOf: sessions)
 
         return TaskBoardSnapshot(
             live: live.map { [$0] } ?? [],
             pending: pending,
-            done: Array(done.prefix(30))
+            done: done
         )
     }
 
@@ -470,11 +482,20 @@ enum TaskBoardParser {
         var lastStartedTask: String?
 
         for (index, line) in workLogMarkdown.split(separator: "\n").enumerated() {
-            let text = String(line)
-            if let started = parseWorkLogTask(text) {
-                lastStartedTask = started
-            } else if text.contains("session_end:") {
-                let title = lastStartedTask ?? "Completed work session"
+            var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.hasPrefix("- ") { text.removeFirst(2) }
+            if text.hasPrefix("session_start:") {
+                lastStartedTask = parseWorkLogTask(text)
+            } else if text.hasPrefix("session_end:") {
+                // A session can span two daily logs. New end records carry their own title.
+                var recordedTitle: String?
+                if let marker = text.range(of: "% task: "),
+                   let time = text.range(of: " at ", options: .backwards),
+                   marker.upperBound < time.lowerBound {
+                    recordedTitle = String(text[marker.upperBound..<time.lowerBound])
+                    text.removeSubrange(text.index(after: marker.lowerBound)..<time.lowerBound)
+                }
+                let title = recordedTitle ?? lastStartedTask ?? "Completed work session"
                 items.append(TaskBoardItem(
                     id: "worklog-\(index)-\(title)",
                     title: title,
@@ -491,13 +512,13 @@ enum TaskBoardParser {
     private static func parseWorkLogTask(_ line: String) -> String? {
         guard let range = line.range(of: "session_start:") else { return nil }
         let remainder = line[range.upperBound...]
-        let beforeEstimate = remainder.components(separatedBy: " (estimated ").first ?? String(remainder)
-        return cleanTaskTitle(beforeEstimate)
+        let delimiter = remainder.range(of: " (estimated ", options: .backwards)
+        return cleanTaskTitle(String(remainder[..<(delimiter?.lowerBound ?? remainder.endIndex)]))
     }
 
     private static func cleanWorkLogDetail(_ line: String) -> String {
         line
-            .replacingOccurrences(of: "- session_end:", with: "")
+            .dropFirst("session_end:".count)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -506,11 +527,9 @@ enum TaskBoardParser {
         if title.hasPrefix("-") {
             title = String(title.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if let hoursRange = title.range(of: #"^\d+(\.\d+)?h\s*-\s*"#, options: .regularExpression) {
-            title.removeSubrange(hoursRange)
-        }
-        if let minutesRange = title.range(of: #"^\d+\s*(min|mins|minutes)\s*-\s*"#, options: .regularExpression) {
-            title.removeSubrange(minutesRange)
+        if let duration = title.range(of: #"^\d+(\.\d+)?\s*(h|m|min|mins|minutes)\s*-\s*"#,
+                                      options: [.regularExpression, .caseInsensitive]) {
+            title.removeSubrange(duration)
         }
         return title.trimmingCharacters(in: .whitespacesAndNewlines)
     }

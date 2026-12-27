@@ -14,6 +14,8 @@ struct ContentView: View {
                 LoginView()
             }
         }
+        .preferredColorScheme(.dark)
+        .tint(.arAccent)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: settings.registered)
     }
 }

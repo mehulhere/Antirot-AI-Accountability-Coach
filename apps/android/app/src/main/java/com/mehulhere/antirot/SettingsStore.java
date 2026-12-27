@@ -19,6 +19,7 @@ public class SettingsStore {
     private static final String DEVICE_ID = "device_id";
     private static final String REGISTERED = "registered";
     private static final String ALARM_SOUND_URI = "alarm_sound_uri";
+    private static final String COACH_THEME = "coach_theme";
     private static final String ALARM_SOUND_MODE = "alarm_sound_mode";
 
     public static final String SOUND_AUTO = "auto";
@@ -80,6 +81,14 @@ public class SettingsStore {
         if (source.contains(key)) {
             destination.putString(key, source.getString(key, ""));
         }
+    }
+
+    CoachTheme getCoachTheme() {
+        return CoachTheme.fromPreference(preferences.getString(COACH_THEME, null));
+    }
+
+    void setCoachTheme(CoachTheme theme) {
+        preferences.edit().putString(COACH_THEME, theme.name()).apply();
     }
 
     public String getServerUrl() {

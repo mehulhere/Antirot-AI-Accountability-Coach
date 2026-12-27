@@ -71,7 +71,7 @@ struct ConfettiBurst: View {
 
     private static func makeParticles() -> [Particle] {
         var rng = SystemRandomNumberGenerator()
-        let colors: [Color] = [.arAccent, .arAccentDim, .arWarning, .arSuccess, .arTextPrimary]
+        let colors: [Color] = [.arAccent, .arSky, .arSuccess, .arTextPrimary]
         return (0..<34).map { _ in
             Particle(
                 angle: Double.random(in: 0...(2 * .pi), using: &rng),

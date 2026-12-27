@@ -31,6 +31,17 @@ public class AntirotApiClient {
         deviceId = settings.getDeviceId();
     }
 
+    boolean isCurrentSession(Context context) {
+        SettingsStore current = new SettingsStore(context);
+        return serverUrl.equals(current.getServerUrl()) && deviceId.equals(current.getDeviceId())
+                && apiToken.equals(current.getApiToken());
+    }
+
+    List<AlarmJob> fetchAlarmPreview() throws Exception {
+        String path = "/v1/alarms/pending?deviceId=" + deviceId + "&preview=true&limit=200";
+        return alarmList(new JSONArray(request("GET", path, null)));
+    }
+
     public void registerDevice(RegistrationCallback callback) {
         runAsync(() -> {
             JSONObject body = new JSONObject();
@@ -78,51 +89,43 @@ public class AntirotApiClient {
         }, callback);
     }
 
-    public void fetchPendingAlarms(AlarmCallback callback) {
-        runAsync(() -> {
-            String path = "/v1/alarms/pending?deviceId=" + deviceId + "&reconcile=true&limit=200";
-            String text = request("GET", path, null);
-            JSONObject response = new JSONObject(text);
-            JSONArray array = response.optJSONArray("alarms");
-            if (array == null) {
-                array = new JSONArray();
-            }
-            List<AlarmJob> alarms = new ArrayList<>();
-            for (int i = 0; i < array.length(); i++) {
-                alarms.add(AlarmJob.fromJson(array.getJSONObject(i)));
-            }
-            callback.onAlarms(
-                    alarms,
-                    stringList(response.optJSONArray("cancelledSeriesIds")),
-                    stringList(response.optJSONArray("cancelledAlarmIds"))
-            );
-        }, callback);
+    // Called on the WorkManager thread so the lease, adapter changes and confirmation
+    // all finish before a newer poll can apply a cancellation for the same series.
+    static final class AlarmBatch {
+        final List<AlarmJob> alarms;
+        final List<String> cancelledSeriesIds;
+        final List<String> cancelledAlarmIds;
+
+        AlarmBatch(JSONObject response) throws org.json.JSONException {
+            alarms = alarmList(response.getJSONArray("alarms"));
+            cancelledSeriesIds = stringList(response.optJSONArray("cancelledSeriesIds"));
+            cancelledAlarmIds = stringList(response.optJSONArray("cancelledAlarmIds"));
+        }
     }
 
-    public void reconcileAlarms(
-            List<AlarmJob> scheduled,
-            List<String> cancelledSeriesIds,
-            Callback callback
-    ) {
-        runAsync(() -> {
-            JSONObject body = new JSONObject();
-            body.put("deviceId", deviceId);
-            JSONArray confirmations = new JSONArray();
-            for (AlarmJob alarm : scheduled) {
-                if (alarm.deliveryToken == null || alarm.deliveryToken.isEmpty()) {
-                    continue;
-                }
-                JSONObject confirmation = new JSONObject();
-                confirmation.put("alarmId", alarm.id);
-                confirmation.put("deliveryToken", alarm.deliveryToken);
-                confirmation.put("localAlarmId", alarm.id);
-                confirmations.put(confirmation);
+    AlarmBatch fetchPendingAlarms(boolean canSchedule) throws Exception {
+        String path = "/v1/alarms/pending?deviceId=" + deviceId + "&reconcile=true&limit=200";
+        if (!canSchedule) path += "&cancellationsOnly=true";
+        return new AlarmBatch(new JSONObject(request("GET", path, null)));
+    }
+
+    void reconcileAlarms(List<AlarmJob> scheduled, List<String> cancelledSeriesIds) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("deviceId", deviceId);
+        JSONArray confirmations = new JSONArray();
+        for (AlarmJob alarm : scheduled) {
+            if (alarm.deliveryToken == null || alarm.deliveryToken.isEmpty()) {
+                continue;
             }
-            body.put("scheduled", confirmations);
-            body.put("cancelledSeriesIds", new JSONArray(cancelledSeriesIds));
-            request("POST", "/v1/alarms/reconcile", body);
-            callback.onResult("Alarm reconciliation confirmed");
-        }, callback);
+            JSONObject confirmation = new JSONObject();
+            confirmation.put("alarmId", alarm.id);
+            confirmation.put("deliveryToken", alarm.deliveryToken);
+            confirmation.put("localAlarmId", alarm.id);
+            confirmations.put(confirmation);
+        }
+        body.put("scheduled", confirmations);
+        body.put("cancelledSeriesIds", new JSONArray(cancelledSeriesIds));
+        request("POST", "/v1/alarms/reconcile", body);
     }
 
     public void fetchRuntimeState(RuntimeStateCallback callback) {
@@ -130,7 +133,7 @@ public class AntirotApiClient {
             String text = request("GET", "/v1/state", null);
             JSONObject body = new JSONObject(text);
             JSONObject runtimeState = body.optJSONObject("runtimeState");
-            callback.onRuntimeState(runtimeState == null ? "unknown" : runtimeState.optString("state", "unknown"));
+            callback.onRuntimeState(CoachState.parse(runtimeState));
         }, callback);
     }
 
@@ -154,7 +157,7 @@ public class AntirotApiClient {
             JSONObject runtimeState = response.optJSONObject("runtimeState");
             callback.onChat(
                     response.optString("reply", text),
-                    runtimeState == null ? null : runtimeState.optString("state", null)
+                    CoachState.parse(runtimeState)
             );
         }, callback);
     }
@@ -172,14 +175,7 @@ public class AntirotApiClient {
     }
 
     private String request(String method, String path, JSONObject body, int readTimeoutMs) throws Exception {
-        URL url = new URL(serverUrl.replaceAll("/+$", "") + path);
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod(method);
-        connection.setConnectTimeout(10_000);
-        connection.setReadTimeout(readTimeoutMs);
-        if (!apiToken.isEmpty()) {
-            connection.setRequestProperty("Authorization", "Bearer " + apiToken);
-        }
+        HttpURLConnection connection = openConnection(method, path, readTimeoutMs);
         if (body != null) {
             connection.setDoOutput(true);
             connection.setRequestProperty("Content-Type", "application/json");
@@ -187,20 +183,7 @@ public class AntirotApiClient {
                 output.write(body.toString().getBytes(StandardCharsets.UTF_8));
             }
         }
-        int code = connection.getResponseCode();
-        BufferedReader reader = new BufferedReader(new InputStreamReader(
-                code < 300 ? connection.getInputStream() : connection.getErrorStream(),
-                StandardCharsets.UTF_8
-        ));
-        StringBuilder builder = new StringBuilder();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            builder.append(line);
-        }
-        if (code >= 300) {
-            throw new IllegalStateException("Server returned " + code + ": " + builder);
-        }
-        return builder.toString();
+        return readResponse(connection);
     }
 
     private String multipartAudioRequest(String path, File file) throws Exception {
@@ -208,16 +191,9 @@ public class AntirotApiClient {
             throw new IllegalArgumentException("Voice note exceeds the 25 MB upload limit");
         }
         String boundary = "Boundary-" + System.currentTimeMillis();
-        URL url = new URL(serverUrl.replaceAll("/+$", "") + path);
-        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
-        connection.setRequestMethod("POST");
-        connection.setConnectTimeout(10_000);
-        connection.setReadTimeout(60_000);
+        HttpURLConnection connection = openConnection("POST", path, 60_000);
         connection.setDoOutput(true);
         connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
-        if (!apiToken.isEmpty()) {
-            connection.setRequestProperty("Authorization", "Bearer " + apiToken);
-        }
 
         try (OutputStream output = connection.getOutputStream();
              FileInputStream input = new FileInputStream(file)) {
@@ -232,15 +208,32 @@ public class AntirotApiClient {
             write(output, "\r\n--" + boundary + "--\r\n");
         }
 
+        return readResponse(connection);
+    }
+
+    private HttpURLConnection openConnection(String method, String path, int readTimeoutMs) throws Exception {
+        URL url = new URL(serverUrl.replaceAll("/+$", "") + path);
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        connection.setRequestMethod(method);
+        connection.setConnectTimeout(10_000);
+        connection.setReadTimeout(readTimeoutMs);
+        if (!apiToken.isEmpty()) {
+            connection.setRequestProperty("Authorization", "Bearer " + apiToken);
+        }
+        return connection;
+    }
+
+    private String readResponse(HttpURLConnection connection) throws Exception {
         int code = connection.getResponseCode();
-        BufferedReader reader = new BufferedReader(new InputStreamReader(
+        StringBuilder builder = new StringBuilder();
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 code < 300 ? connection.getInputStream() : connection.getErrorStream(),
                 StandardCharsets.UTF_8
-        ));
-        StringBuilder builder = new StringBuilder();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            builder.append(line);
+        ))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                builder.append(line);
+            }
         }
         if (code >= 300) {
             throw new IllegalStateException("Server returned " + code + ": " + builder);
@@ -270,20 +263,24 @@ public class AntirotApiClient {
         void onRegistered(String deviceToken);
     }
 
-    public interface AlarmCallback extends Callback {
-        void onAlarms(List<AlarmJob> alarms, List<String> cancelledSeriesIds, List<String> cancelledAlarmIds);
-    }
-
     public interface ChatCallback extends Callback {
-        void onChat(String reply, String runtimeState);
+        void onChat(String reply, CoachState runtimeState);
     }
 
     public interface RuntimeStateCallback extends Callback {
-        void onRuntimeState(String state);
+        void onRuntimeState(CoachState state);
     }
 
     private interface ThrowingRunnable {
         void run() throws Exception;
+    }
+
+    private static List<AlarmJob> alarmList(JSONArray array) throws org.json.JSONException {
+        List<AlarmJob> alarms = new ArrayList<>();
+        for (int index = 0; index < array.length(); index++) {
+            alarms.add(AlarmJob.fromJson(array.getJSONObject(index)));
+        }
+        return alarms;
     }
 
     private static List<String> stringList(JSONArray array) {

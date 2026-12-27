@@ -15,9 +15,7 @@ import androidx.work.WorkerParameters;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 public class AlarmSyncWorker extends Worker {
     private static final String PERIODIC_WORK = "antirot-alarm-sync";
@@ -44,7 +42,12 @@ public class AlarmSyncWorker extends Worker {
     }
 
     public static void runNow(Context context) {
-        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(AlarmSyncWorker.class).build();
+        Constraints constraints = new Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .build();
+        OneTimeWorkRequest request = new OneTimeWorkRequest.Builder(AlarmSyncWorker.class)
+                .setConstraints(constraints)
+                .build();
         WorkManager.getInstance(context).enqueueUniqueWork(
                 IMMEDIATE_WORK,
                 ExistingWorkPolicy.REPLACE,
@@ -52,53 +55,44 @@ public class AlarmSyncWorker extends Worker {
         );
     }
 
+    // Periodic and immediate work have separate WorkManager identities. Keep the
+    // network round trip out of AlarmScheduler's lock so logout can still proceed.
+    private static final Object SYNC_LOCK = new Object();
+
     @NonNull
     @Override
     public Result doWork() {
-        SettingsStore settings = new SettingsStore(getApplicationContext());
-        if (settings.getApiToken().isEmpty()) {
-            return Result.success();
-        }
-        AntirotApiClient api = new AntirotApiClient(getApplicationContext());
-        CountDownLatch completed = new CountDownLatch(1);
-        AtomicBoolean success = new AtomicBoolean(false);
-        api.fetchPendingAlarms(new AntirotApiClient.AlarmCallback() {
-            @Override
-            public void onAlarms(
-                    List<AlarmJob> alarms,
-                    List<String> cancelledSeriesIds,
-                    List<String> cancelledAlarmIds
-            ) {
-                AlarmScheduler scheduler = new AlarmScheduler(getApplicationContext());
-                scheduler.cancelSeries(cancelledSeriesIds);
-                for (String alarmId : cancelledAlarmIds) {
-                    scheduler.cancelAlarm(alarmId);
-                }
+        synchronized (SYNC_LOCK) {
+            Context context = getApplicationContext();
+            if (isStopped() || new SettingsStore(context).getApiToken().isEmpty()) {
+                return Result.success();
+            }
+            AntirotApiClient api = new AntirotApiClient(context);
+            AlarmScheduler scheduler = new AlarmScheduler(context);
+            try {
+                AntirotApiClient.AlarmBatch batch = api.fetchPendingAlarms(scheduler.canScheduleAlarms());
                 List<AlarmJob> scheduled = new ArrayList<>();
-                for (AlarmJob alarm : alarms) {
-                    if (scheduler.schedule(alarm).scheduled) {
-                        scheduled.add(alarm);
+                // Even a replaced worker can hold leases. Finish them for the same account.
+                boolean applied = scheduler.runInCurrentSession(api, () -> {
+                    scheduler.cancelSeries(batch.cancelledSeriesIds);
+                    for (String id : batch.cancelledAlarmIds) scheduler.cancelAlarm(id);
+                    for (AlarmJob alarm : batch.alarms) {
+                        AlarmScheduler.ScheduleResult result = scheduler.schedule(alarm);
+                        if (result.scheduled) scheduled.add(alarm);
+                        else android.util.Log.w("AntirotAlarms", "Alarm scheduling pending: " + result.message);
                     }
-                }
-                api.reconcileAlarms(scheduled, cancelledSeriesIds, message -> {
-                    success.set(!message.startsWith("🔴 FALLBACK:"));
-                    completed.countDown();
                 });
-            }
-
-            @Override
-            public void onResult(String message) {
-                completed.countDown();
-            }
-        });
-        try {
-            if (!completed.await(45, TimeUnit.SECONDS)) {
+                if (!applied) return Result.success();
+                api.reconcileAlarms(scheduled, batch.cancelledSeriesIds);
+                if (!isStopped() && scheduler.hasLegacyAlarms() && api.isCurrentSession(context)) {
+                    scheduler.restoreLegacyAlarms(api, api.fetchAlarmPreview());
+                }
+                return Result.success();
+            } catch (Exception error) {
+                android.util.Log.w("AntirotAlarms", "🔴 FALLBACK: alarm sync failed - Reason: "
+                        + error.getClass().getSimpleName() + " - Impact: reconciliation will retry");
                 return Result.retry();
             }
-        } catch (InterruptedException error) {
-            Thread.currentThread().interrupt();
-            return Result.retry();
         }
-        return success.get() ? Result.success() : Result.retry();
     }
 }

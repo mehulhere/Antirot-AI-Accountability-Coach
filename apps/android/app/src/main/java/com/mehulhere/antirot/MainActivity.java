@@ -12,11 +12,12 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 
 import com.google.android.gms.auth.api.signin.GoogleSignIn;
@@ -41,17 +42,16 @@ public class MainActivity extends android.app.Activity {
     private EditText serverUrl;
     private EditText apiToken;
     private EditText coachDraft;
-    private TextView coachTranscript;
-    private Button voiceButton;
-    private LinearLayout quickActionRow;
+    private CoachPanel coach;
     private LinearLayout root;
     private boolean showDeveloperSettings = false;
     private long coachSession;
+    private long runtimeStateRequest;
     private AlertDialog namePrompt;
     private boolean namePromptSent = false;
     private String onboardingName = "";
-    private String runtimeState = "unknown";
-    private final StringBuilder coachLog = new StringBuilder();
+    private CoachState runtimeState = CoachState.UNKNOWN;
+    private final List<String[]> coachLog = new ArrayList<>();
     private final ArrayDeque<QueuedChatMessage> chatQueue = new ArrayDeque<>();
     private final ArrayDeque<File> speechQueue = new ArrayDeque<>();
     private final List<File> voiceMessages = new ArrayList<>();
@@ -63,7 +63,7 @@ public class MainActivity extends android.app.Activity {
     private final Runnable quickActionRefreshRunnable = new Runnable() {
         @Override
         public void run() {
-            renderQuickActions();
+            refreshRuntimeState();
             quickActionRefreshHandler.postDelayed(this, QUICK_ACTION_REFRESH_MS);
         }
     };
@@ -76,7 +76,16 @@ public class MainActivity extends android.app.Activity {
         NotificationHelper.ensureChannels(this);
         setContentView(buildView());
         requestNotificationPermissionIfNeeded();
-        refreshRuntimeState();
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (Build.VERSION.SDK_INT < 33 && keyCode == KeyEvent.KEYCODE_BACK
+                && !event.isCanceled() && coach.settingsOpen()) {
+            coach.toggleSettings();
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
     }
 
     @Override
@@ -111,9 +120,9 @@ public class MainActivity extends android.app.Activity {
         chatQueue.clear();
         chatQueueProcessing = false;
         speechQueueProcessing = false;
-        coachLog.setLength(0);
+        coachLog.clear();
         coachDraft.setText("");
-        runtimeState = "unknown";
+        runtimeState = CoachState.UNKNOWN;
         onboardingName = "";
         namePromptSent = false;
         if (namePrompt != null) {
@@ -128,58 +137,61 @@ public class MainActivity extends android.app.Activity {
         }
     }
 
-    private ScrollView buildView() {
-        ScrollView scroll = new ScrollView(this);
-        root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(36, 48, 36, 48);
-        root.setBackgroundColor(0xFF101418);
-        scroll.addView(root);
-
-        TextView title = new TextView(this);
-        title.setText("Antirot");
-        title.setTextColor(0xFFF5F7FA);
-        title.setTextSize(32);
-        title.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("Phone alarm client. The coach is on the VPS; this device makes noise.");
-        subtitle.setTextColor(0xFFA7B0BA);
-        subtitle.setPadding(0, 8, 0, 24);
-        root.addView(subtitle);
-
-        TextView backend = new TextView(this);
-        backend.setText("Backend: api.antirot.org");
-        backend.setTextColor(0xFFA7B0BA);
-        backend.setPadding(0, 0, 0, 16);
-        root.addView(backend);
-
-        renderCoachSurface();
-
-        root.addView(button("Sign in with Google", this::signInWithGoogle));
-        root.addView(button("Reset local login", this::resetBackendSession));
-        root.addView(button("Use auto normal/loud sounds", () -> setAlarmSoundMode(SettingsStore.SOUND_AUTO)));
-        root.addView(button("Use bundled normal sound", () -> setAlarmSoundMode(SettingsStore.SOUND_NORMAL)));
-        root.addView(button("Use bundled loud sound", () -> setAlarmSoundMode(SettingsStore.SOUND_LOUD)));
-        root.addView(button("Choose custom alarm sound", this::chooseAlarmSound));
-        root.addView(button("Grant exact alarm permission", this::openExactAlarmPermission));
-        root.addView(button("Schedule normal test alarm", () -> scheduleTest("normal")));
-        root.addView(button("Schedule loud test alarm", () -> scheduleTest("loud")));
-        root.addView(button("Poll pending VPS alarms", this::pollPending));
-        root.addView(button("Open usage access settings", () -> new UsageStatsHelper(this).openUsageAccessSettings()));
-        root.addView(button("Show last 30 min usage", this::showUsage));
+    private View buildView() {
+        String existingDraft = coachDraft == null ? "" : coachDraft.getText().toString();
+        boolean signedIn = !settings.getApiToken().isEmpty();
+        coach = new CoachPanel(this, signedIn, this::signInWithGoogle, this::toggleVoice, this::sendDraftToCoach);
+        int top = coach.getPaddingTop(), bottom = coach.getPaddingBottom(), side = coach.getPaddingLeft();
+        if (Build.VERSION.SDK_INT >= 35) {
+            coach.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets safe = insets.getInsets(WindowInsets.Type.systemBars()
+                        | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+                view.setPadding(side + safe.left, top + safe.top, side + safe.right, bottom + safe.bottom);
+                return insets;
+            });
+        }
+        root = coach.settings;
+        status = coach.status;
+        coachDraft = coach.draft;
+        coachDraft.setText(existingDraft);
+        coachDraft.setSelection(existingDraft.length());
+        coach.setRecording(voiceRecorder.isRecording());
+        for (String[] entry : coachLog) coach.addMessage(entry[0], entry[1]);
+        for (File file : voiceMessages) {
+            coach.addPlayback(button("Play voice message", () -> playVoiceMessage(file)));
+        }
+        showRuntimeState(runtimeState);
+        coach.addThemePicker(settings);
+        coach.settingsGroup("Account");
+        if (signedIn) root.addView(button("Refresh coach status", this::refreshRuntimeState));
+        root.addView(button(signedIn ? "Switch Google account" : "Sign in with Google", this::signInWithGoogle));
+        root.addView(button(signedIn ? "Sign out on this device" : "Reset local login", this::resetBackendSession));
+        coach.settingsGroup("Alarm sound");
+        coach.soundOption(SettingsStore.SOUND_AUTO, "Automatic", () -> setAlarmSoundMode(SettingsStore.SOUND_AUTO));
+        coach.soundOption(SettingsStore.SOUND_NORMAL, "Normal", () -> setAlarmSoundMode(SettingsStore.SOUND_NORMAL));
+        coach.soundOption(SettingsStore.SOUND_LOUD, "Loud", () -> setAlarmSoundMode(SettingsStore.SOUND_LOUD));
+        coach.soundOption(SettingsStore.SOUND_CUSTOM, "Choose a sound…", this::chooseAlarmSound);
+        coach.showSound(settings.getAlarmSoundMode());
+        coach.settingsGroup("Alarms");
+        root.addView(button("Exact alarm permission", this::openExactAlarmPermission));
+        root.addView(button("Test normal alarm", () -> scheduleTest("normal")));
+        root.addView(button("Test loud alarm", () -> scheduleTest("loud")));
+        root.addView(button("Sync alarms", this::pollPending));
+        coach.settingsGroup("App usage");
+        root.addView(button("Usage access settings", () -> new UsageStatsHelper(this).openUsageAccessSettings()));
+        root.addView(button("Last 30 minutes", this::showUsage));
         if (BuildConfig.DEBUG) {
+            coach.settingsGroup("Development");
             root.addView(button("Developer settings", this::toggleDeveloperSettings));
         }
 
-        status = new TextView(this);
-        status.setTextColor(0xFFF5F7FA);
-        status.setPadding(0, 24, 0, 0);
-        status.setText(statusText());
-        root.addView(status);
+        TextView device = new TextView(this);
+        device.setText("Device: " + settings.getDeviceId());
+        device.setTextColor(getColor(R.color.antirot_muted));
+        device.setPadding(0, 24, 0, 12);
+        root.addView(device);
         renderDeveloperSettings();
-        return scroll;
+        return coach;
     }
 
     private EditText input(String hint, String value) {
@@ -187,84 +199,13 @@ public class MainActivity extends android.app.Activity {
         editText.setHint(hint);
         editText.setText(value);
         editText.setSingleLine(true);
-        editText.setTextColor(0xFFF5F7FA);
-        editText.setHintTextColor(0xFFA7B0BA);
+        editText.setTextColor(getColor(R.color.antirot_text));
+        editText.setHintTextColor(getColor(R.color.antirot_muted));
         return editText;
     }
 
     private Button button(String text, Runnable action) {
-        Button button = new Button(this);
-        button.setText(text);
-        button.setAllCaps(false);
-        button.setOnClickListener(view -> action.run());
-        return button;
-    }
-
-    private void renderCoachSurface() {
-        TextView heading = new TextView(this);
-        heading.setText("Coach chat");
-        heading.setTextColor(0xFFF5F7FA);
-        heading.setTextSize(22);
-        heading.setPadding(0, 18, 0, 8);
-        root.addView(heading);
-
-        TextView state = new TextView(this);
-        state.setText("State: " + runtimeState);
-        state.setTextColor(0xFFA7B0BA);
-        state.setPadding(0, 0, 0, 8);
-        root.addView(state);
-
-        quickActionRow = new LinearLayout(this);
-        quickActionRow.setOrientation(LinearLayout.VERTICAL);
-        root.addView(quickActionRow);
-        renderQuickActions();
-
-        coachTranscript = new TextView(this);
-        coachTranscript.setText(coachLog.length() == 0
-                ? "Antirot is ready. Speak or send a short check-in."
-                : coachLog.toString());
-        coachTranscript.setTextColor(0xFFF5F7FA);
-        coachTranscript.setPadding(0, 10, 0, 8);
-        root.addView(coachTranscript);
-        for (File file : voiceMessages) {
-            root.addView(button("Play voice message", () -> playVoiceMessage(file)));
-        }
-
-        voiceButton = button("Speak", this::toggleVoice);
-        root.addView(voiceButton);
-
-        coachDraft = input("Speak or type the user's next message", "");
-        root.addView(coachDraft);
-        root.addView(button("Send to coach", this::sendDraftToCoach));
-        root.addView(button("Refresh state options", this::refreshRuntimeState));
-    }
-
-    private void renderQuickActions() {
-        if (quickActionRow == null) {
-            return;
-        }
-        quickActionRow.removeAllViews();
-        List<CoachQuickAction> actions = CoachQuickAction.forState(runtimeState);
-        if (actions.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("No quick actions for this state.");
-            empty.setTextColor(0xFFA7B0BA);
-            quickActionRow.addView(empty);
-            return;
-        }
-        for (CoachQuickAction action : actions) {
-            quickActionRow.addView(button(action.title, () -> handleQuickAction(action)));
-        }
-    }
-
-    private void handleQuickAction(CoachQuickAction action) {
-        if (action.fillsDraft) {
-            coachDraft.setText(action.message);
-            coachDraft.setSelection(coachDraft.getText().length());
-            status.setText("Finish the sentence.");
-            return;
-        }
-        sendCoachMessage(action.message);
+        return coach.action(text, false, action);
     }
 
     private void sendDraftToCoach() {
@@ -308,16 +249,17 @@ public class MainActivity extends android.app.Activity {
         long session = coachSession;
         new AntirotApiClient(this).chat(message, queued.requestId, new AntirotApiClient.ChatCallback() {
             @Override
-            public void onChat(String reply, String nextRuntimeState) {
+            public void onChat(String reply, CoachState nextRuntimeState) {
                 runOnUiThread(() -> {
                     if (session != coachSession) {
                         return;
                     }
                     appendCoach("coach", reply);
-                    if (nextRuntimeState != null && !nextRuntimeState.trim().isEmpty()) {
-                        runtimeState = nextRuntimeState.trim();
+                    if (nextRuntimeState != null) {
+                        runtimeStateRequest++;
+                        showRuntimeState(nextRuntimeState);
                     }
-                    status.setText("Ready");
+                    status.setText("");
                     chatQueueProcessing = false;
                     reconcileAlarms();
                     processChatQueue();
@@ -340,16 +282,14 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void appendCoach(String speaker, String message) {
-        coachLog.append(speaker).append(": ").append(message).append("\n\n");
-        if (coachTranscript != null) {
-            coachTranscript.setText(coachLog.toString());
-        }
+        coachLog.add(new String[] {speaker, message});
+        coach.addMessage(speaker, message);
     }
 
     private void toggleVoice() {
         if (voiceRecorder.isRecording()) {
             File file = voiceRecorder.stop();
-            voiceButton.setText("Speak");
+            coach.setRecording(false);
             if (file != null) {
                 transcribeAndSend(file);
             }
@@ -359,7 +299,7 @@ public class MainActivity extends android.app.Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] { Manifest.permission.RECORD_AUDIO }, 11);
-            status.setText("Grant microphone permission, then tap Speak again.");
+            status.setText("Allow microphone access, then tap the microphone again.");
             return;
         }
 
@@ -370,11 +310,11 @@ public class MainActivity extends android.app.Activity {
                     deleteClip(file);
                     return;
                 }
-                voiceButton.setText("Speak");
+                coach.setRecording(false);
                 transcribeAndSend(file);
             }));
-            voiceButton.setText("Stop");
-            status.setText("Listening: 10s minimum, gentle silence cutoff.");
+            coach.setRecording(true);
+            status.setText("Listening… Tap stop when you’re done.");
         } catch (Exception error) {
             status.setText("Voice failed: " + error.getMessage());
         }
@@ -423,18 +363,24 @@ public class MainActivity extends android.app.Activity {
         }));
     }
 
+    private void showRuntimeState(CoachState state) {
+        runtimeState = state;
+        coach.showState(state, this::sendCoachMessage);
+    }
+
     private void refreshRuntimeState() {
+        if (settings.getApiToken().isEmpty()) return;
         long session = coachSession;
+        long request = ++runtimeStateRequest;
         new AntirotApiClient(this).fetchRuntimeState(new AntirotApiClient.RuntimeStateCallback() {
             @Override
-            public void onRuntimeState(String state) {
+            public void onRuntimeState(CoachState state) {
                 runOnUiThread(() -> {
-                    if (session != coachSession) {
-                        return;
+                    if (session != coachSession || request != runtimeStateRequest) return;
+                    showRuntimeState(state == null ? CoachState.UNKNOWN : state);
+                    if (!chatQueueProcessing && !speechQueueProcessing && !voiceRecorder.isRecording()) {
+                        status.setText("");
                     }
-                    runtimeState = state == null || state.trim().isEmpty() ? "unknown" : state.trim();
-                    setContentView(buildView());
-                    status.setText("State refreshed: " + runtimeState);
                     promptNameIfNeeded();
                 });
             }
@@ -442,12 +388,8 @@ public class MainActivity extends android.app.Activity {
             @Override
             public void onResult(String message) {
                 runOnUiThread(() -> {
-                    if (session != coachSession) {
-                        return;
-                    }
-                    runtimeState = "unknown";
-                    renderQuickActions();
-                    if (status != null) {
+                    if (session != coachSession || request != runtimeStateRequest) return;
+                    if (!chatQueueProcessing && !speechQueueProcessing && !voiceRecorder.isRecording()) {
                         status.setText("State unavailable: " + message);
                     }
                 });
@@ -456,12 +398,14 @@ public class MainActivity extends android.app.Activity {
     }
 
     private void promptNameIfNeeded() {
-        if (namePromptSent || (!"onboarding".equals(runtimeState) && !"unknown".equals(runtimeState))) {
+        if (namePromptSent || (namePrompt != null && namePrompt.isShowing())
+                || (!"onboarding".equals(runtimeState.name) && !"unknown".equals(runtimeState.name))) {
             return;
         }
         long session = coachSession;
         EditText input = input("Name", onboardingName);
-        namePrompt = new AlertDialog.Builder(this)
+        namePrompt = new AlertDialog.Builder(this, getResources().getBoolean(R.bool.antirot_light_bars)
+                ? android.R.style.Theme_Material_Light_Dialog_Alert : android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle("Your name")
                 .setMessage("The rest can be handled by voice.")
                 .setView(input)
@@ -487,7 +431,7 @@ public class MainActivity extends android.app.Activity {
                             return;
                         }
                         appendCoach("coach", reply);
-                        status.setText("Ready");
+                        status.setText("");
                     }));
                 })
                 .show();
@@ -500,7 +444,7 @@ public class MainActivity extends android.app.Activity {
             return;
         }
         Button playButton = button("Play voice message", () -> playVoiceMessage(file));
-        root.addView(playButton);
+        coach.addPlayback(playButton);
     }
 
     private void playVoiceMessage(File file) {
@@ -655,50 +599,25 @@ public class MainActivity extends android.app.Activity {
 
     private void setAlarmSoundMode(String mode) {
         settings.setAlarmSoundMode(mode);
+        coach.showSound(mode);
         if (!SettingsStore.SOUND_CUSTOM.equals(mode)) {
             settings.setAlarmSoundUri("");
         }
-        status.setText("Alarm sound changed. " + statusText());
+        status.setText("Alarm sound updated.");
     }
 
     private void pollPending() {
         saveSettings();
+        if (settings.getApiToken().isEmpty()) {
+            status.setText("Sign in to sync alarms.");
+            return;
+        }
         reconcileAlarms();
+        status.setText("Alarm sync requested.");
     }
 
     private void reconcileAlarms() {
-        AntirotApiClient api = new AntirotApiClient(this);
-        api.fetchPendingAlarms(new AntirotApiClient.AlarmCallback() {
-            @Override
-            public void onAlarms(List<AlarmJob> alarms, List<String> cancelledSeriesIds, List<String> cancelledAlarmIds) {
-                AlarmScheduler scheduler = new AlarmScheduler(MainActivity.this);
-                scheduler.cancelSeries(cancelledSeriesIds);
-                for (String alarmId : cancelledAlarmIds) {
-                    scheduler.cancelAlarm(alarmId);
-                }
-                List<AlarmJob> scheduled = new java.util.ArrayList<>();
-                for (AlarmJob alarm : alarms) {
-                    AlarmScheduler.ScheduleResult result = scheduler.schedule(alarm);
-                    if (result.scheduled) {
-                        scheduled.add(alarm);
-                    } else {
-                        runOnUiThread(() -> status.setText("Alarm scheduling will retry: " + result.message));
-                    }
-                }
-                api.reconcileAlarms(scheduled, cancelledSeriesIds, message -> runOnUiThread(() -> {
-                    if (message.startsWith("🔴 FALLBACK:")) {
-                        status.setText("Alarm reconciliation will retry: " + message);
-                    } else {
-                        status.setText("Scheduled " + scheduled.size() + " alarm(s); cancelled obsolete series.");
-                    }
-                }));
-            }
-
-            @Override
-            public void onResult(String message) {
-                runOnUiThread(() -> status.setText(message));
-            }
-        });
+        AlarmSyncWorker.runNow(this);
     }
 
     private void showUsage() {
@@ -724,6 +643,7 @@ public class MainActivity extends android.app.Activity {
         serverUrl = null;
         apiToken = null;
         setContentView(buildView());
+        coach.toggleSettings();
     }
 
     private void renderDeveloperSettings() {
@@ -741,11 +661,7 @@ public class MainActivity extends android.app.Activity {
             return;
         }
 
-        TextView heading = new TextView(this);
-        heading.setText("Developer settings");
-        heading.setTextColor(0xFFF5F7FA);
-        heading.setPadding(0, 28, 0, 8);
-        root.addView(heading);
+        coach.settingsGroup("Backend");
 
         serverUrl = input("Antirot backend URL", settings.getServerUrl());
         apiToken = input("Development API token", settings.getApiToken());
@@ -767,7 +683,7 @@ public class MainActivity extends android.app.Activity {
 
     private void resetBackendSession() {
         clearCoachSession();
-        settings.resetBackendSession();
+        new AlarmScheduler(this).resetBackendSession(settings);
         serverUrl = null;
         apiToken = null;
         setContentView(buildView());
@@ -791,7 +707,8 @@ public class MainActivity extends android.app.Activity {
         }
         settings.setAlarmSoundUri(picked.toString());
         settings.setAlarmSoundMode(SettingsStore.SOUND_CUSTOM);
-        status.setText("Selected alarm sound. " + statusText());
+        coach.showSound(SettingsStore.SOUND_CUSTOM);
+        status.setText("Custom alarm sound selected.");
     }
 
     private String statusText() {
