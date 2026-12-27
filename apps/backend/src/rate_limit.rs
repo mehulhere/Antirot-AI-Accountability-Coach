@@ -8,7 +8,13 @@ const MAX_TRACKED_BUCKETS: usize = 10_000;
 
 #[derive(Clone, Default)]
 pub struct RequestRateLimiter {
-    entries: Arc<Mutex<HashMap<String, Window>>>,
+    buckets: Arc<Mutex<Buckets>>,
+}
+
+#[derive(Default)]
+struct Buckets {
+    entries: HashMap<String, Window>,
+    oldest_start: Option<Instant>,
 }
 
 struct Window {
@@ -28,15 +34,30 @@ impl RequestRateLimiter {
 
         let now = Instant::now();
         let key = format!("{bucket}:{subject}");
-        let Ok(mut entries) = self.entries.lock() else {
+        let Ok(mut buckets) = self.buckets.lock() else {
             return false;
         };
+        let Buckets {
+            entries,
+            oldest_start,
+        } = &mut *buckets;
 
         if entries.len() >= MAX_TRACKED_BUCKETS && !entries.contains_key(&key) {
-            entries.retain(|_, entry| now.duration_since(entry.started_at) < window);
-            if entries.len() >= MAX_TRACKED_BUCKETS {
+            // After a full scan freed nothing, even the oldest entry must be
+            // eligible before another scan can help. Windows can vary by caller.
+            if oldest_start.is_some_and(|start| now.duration_since(start) < window) {
                 return false;
             }
+            let mut oldest = now;
+            entries.retain(|_, entry| {
+                oldest = oldest.min(entry.started_at);
+                now.duration_since(entry.started_at) < window
+            });
+            if entries.len() >= MAX_TRACKED_BUCKETS {
+                *oldest_start = Some(oldest);
+                return false;
+            }
+            *oldest_start = None;
         }
 
         let entry = entries.entry(key).or_insert(Window {
@@ -46,6 +67,7 @@ impl RequestRateLimiter {
         if now.duration_since(entry.started_at) >= window {
             entry.started_at = now;
             entry.count = 0;
+            *oldest_start = None;
         }
         if entry.count >= limit {
             return false;
@@ -79,7 +101,28 @@ mod tests {
 
     use axum::http::{HeaderMap, HeaderValue};
 
-    use super::RequestRateLimiter;
+    use super::{RequestRateLimiter, MAX_TRACKED_BUCKETS};
+
+    #[test]
+    fn full_limiter_rechecks_expiry_for_shorter_windows() {
+        let limiter = RequestRateLimiter::default();
+        let minute = Duration::from_secs(60);
+        for i in 0..MAX_TRACKED_BUCKETS {
+            assert!(limiter.check_key("chat", &i.to_string(), 2, minute));
+        }
+        {
+            let mut buckets = limiter.buckets.lock().unwrap();
+            buckets.entries.get_mut("chat:0").unwrap().started_at -= Duration::from_secs(30);
+        }
+
+        assert!(!limiter.check_key("chat", "new", 2, minute));
+        assert!(!limiter.check_key("chat", "new", 2, minute));
+        assert!(limiter.check_key("chat", "1", 2, minute));
+        assert!(!limiter.check_key("chat", "1", 2, minute));
+        assert!(limiter.check_key("chat", "new", 2, Duration::from_secs(15)));
+        assert!(!limiter.check_key("chat", "0", 2, minute));
+        assert!(!limiter.check_key("chat", "1", 2, minute));
+    }
 
     #[test]
     fn rejects_requests_after_bucket_limit() {
