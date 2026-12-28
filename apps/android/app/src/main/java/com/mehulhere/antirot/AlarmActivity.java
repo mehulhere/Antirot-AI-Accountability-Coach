@@ -116,26 +116,32 @@ public class AlarmActivity extends android.app.Activity {
         root.addView(title);
 
         TextView message = new TextView(this);
-        message.setText(alarm.message == null ? "Come back." : alarm.message);
+        message.setText(alarm.isWorkReminder()
+                ? "“I'm awake” silences this alarm. Reminders repeat every 5 minutes until you tell your coach what you did and for how long."
+                : (alarm.message == null ? "Come back." : alarm.message));
         message.setTextColor(getColor(R.color.antirot_muted));
         message.setTextSize(18);
         message.setGravity(Gravity.CENTER);
         message.setPadding(0, dp(12), 0, dp(40));
         root.addView(message);
 
-        root.addView(CoachPanel.action(this, "I'm awake", true, () -> finishWithAction("ack", 0)));
-        root.addView(snoozeButton("Snooze · 9 min", 9));
-        root.addView(snoozeButton("Need more time · 15 min", 15));
+        root.addView(CoachPanel.action(this, "I'm awake", true, () -> finishWithAction("ack", 0, false)));
+        if (alarm.isWorkReminder()) {
+            root.addView(CoachPanel.action(this, "Check in with coach", false, () -> finishWithAction("ack", 0, true)));
+        } else {
+            root.addView(snoozeButton("Snooze · 9 min", 9));
+            root.addView(snoozeButton("Need more time · 15 min", 15));
+        }
         return screen;
     }
 
     private Button snoozeButton(String label, int minutes) {
-        Button button = CoachPanel.action(this, label, false, () -> finishWithAction("snooze", minutes));
+        Button button = CoachPanel.action(this, label, false, () -> finishWithAction("snooze", minutes, false));
         button.setGravity(Gravity.CENTER);
         return button;
     }
 
-    private void finishWithAction(String action, int minutes) {
+    private void finishWithAction(String action, int minutes, boolean checkIn) {
         if (actionInProgress) return;
         if (!scheduler.isTracked(alarm)) {
             finish();
@@ -158,20 +164,30 @@ public class AlarmActivity extends android.app.Activity {
             return;
         }
         AntirotApiClient api = new AntirotApiClient(this);
-        api.acknowledge(alarm.id, action, minutes, (inactive, failure) -> runOnUiThread(() -> {
-            if (failure == null) {
+        // Work reminders have no replacement to wait for. Silence this ring even offline.
+        if (alarm.isWorkReminder()) {
+            scheduler.applyAction(alarm, AntirotApiClient.AlarmActionResult.CURRENT_ONLY);
+            if (checkIn) {
+                startActivity(new Intent(this, MainActivity.class)
+                        .setAction(MainActivity.ACTION_CHECK_IN)
+                        .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            }
+            finish();
+        }
+        api.acknowledge(alarm, action, minutes, (result, failure) -> runOnUiThread(() -> {
+            if (failure == null || alarm.isWorkReminder()) {
                 scheduler.runInCurrentSession(api, () -> {
-                    if (inactive) {
-                        if (scheduler.isTracked(alarm)) scheduler.cancelAlarm(alarm.id);
+                    if (failure == null) {
+                        scheduler.applyAction(alarm, result);
+                        if (result == AntirotApiClient.AlarmActionResult.INACTIVE) {
+                            Toast.makeText(getApplicationContext(), "Alarm no longer active", Toast.LENGTH_SHORT).show();
+                        }
                     } else {
-                        scheduler.cancelGeneration(alarm);
+                        Toast.makeText(getApplicationContext(), "Silenced on this phone. Couldn’t sync with your coach. Reminders will continue.", Toast.LENGTH_LONG).show();
                     }
                     reconcileAfterAction();
                 });
-                if (!isDestroyed() && !isFinishing()) {
-                    if (inactive) Toast.makeText(this, "Alarm no longer active", Toast.LENGTH_SHORT).show();
-                    finish();
-                }
+                if (!isDestroyed() && !isFinishing()) finish();
                 return;
             }
             if (isFinishing() || isDestroyed()) return;

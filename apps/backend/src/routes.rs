@@ -1307,6 +1307,13 @@ async fn record_alarm_action(
             .await?;
     }
 
+    // Android's "I'm awake" and iOS stop/clear silence one work reminder.
+    // A cancelled row creates a *series* tombstone on the next sync, so use
+    // acknowledged directly and never cancel the generation.
+    let work_alarm = matches!(
+        AlarmKind::parse(alarm_row.get("kind")),
+        Some(AlarmKind::SessionAlarm | AlarmKind::SessionOverdue)
+    );
     let mut replacement_alarm = None;
     let status = match action.as_str() {
         "snooze" => {
@@ -1409,7 +1416,14 @@ async fn record_alarm_action(
                             fire_at: next_fire_at,
                             hidden_buffer_applied,
                             requires_acknowledgement,
-                            expires_at: Some(next_fire_at + Duration::hours(2)),
+                            expires_at: Some(
+                                next_fire_at
+                                    + if work_alarm {
+                                        Duration::minutes(5)
+                                    } else {
+                                        Duration::hours(2)
+                                    },
+                            ),
                         },
                     )
                     .await?;
@@ -1447,6 +1461,44 @@ async fn record_alarm_action(
                 "pending".to_string()
             }
         }
+        "ack" | "stop" | "dismiss" | "clear" if work_alarm => {
+            let changed = transaction
+                .execute(
+                    "UPDATE alarms SET status='acknowledged', updated_at=now(),
+                         delivery_token=NULL, delivery_lease_expires_at=NULL
+                     WHERE id=$1 AND device_id=$2 AND status IN ('pending','leased','scheduled')",
+                    &[&alarm_id, &request.device_id],
+                )
+                .await?;
+            if changed == 1 {
+                // Android through 0.1.1 removes the whole local series on
+                // success, then immediately syncs. Reoffer its future jobs with
+                // the same IDs. Keep local IDs for cancellation if the response
+                // is lost. Do not touch other devices or in-progress leases.
+                if !request.preserves_work_reminders {
+                    transaction
+                        .execute(
+                            "UPDATE alarms a SET status='pending', delivery_token=NULL,
+                           delivery_lease_expires_at=NULL, updated_at=now()
+                         FROM devices d
+                         WHERE a.device_id=$1 AND d.device_id=a.device_id AND d.platform='android'
+                           AND a.series_id=$2 AND a.generation=$3 AND a.status='scheduled'
+                           AND a.kind IN ('session_alarm','session_overdue') AND a.fire_at>now()",
+                            &[&request.device_id, &series_id, &generation],
+                        )
+                        .await?;
+                }
+                // Adopt in-flight work from before rolling reminders were enabled.
+                transaction.execute(
+                    "UPDATE user_runtime_states SET metadata=metadata || '{\"repeat_until_checkin\":true}'::jsonb
+                     WHERE user_id=(SELECT user_id FROM devices WHERE device_id=$1)
+                       AND state='working' AND alarm_series_id=$2 AND alarm_generation=$3
+                       AND metadata->>'repeat_until_checkin' IS DISTINCT FROM 'true'",
+                    &[&request.device_id, &series_id, &generation],
+                ).await?;
+            }
+            "acknowledged".to_string()
+        }
         "ack" | "stop" | "dismiss" | "clear" => {
             transaction
                 .execute(
@@ -1471,9 +1523,7 @@ async fn record_alarm_action(
         ok: true,
         alarm_id,
         status,
-        cancelled_series_ids: if action == "snooze"
-            || matches!(action.as_str(), "ack" | "stop" | "dismiss" | "clear")
-        {
+        cancelled_series_ids: if action == "snooze" || !work_alarm {
             vec![series_id]
         } else {
             Vec::new()
@@ -3267,7 +3317,10 @@ fn parse_session_end(end: &str) -> Option<(i64, i64, Option<&str>, DateTime<Utc>
     let (productivity, suffix) = rest.split_once('%')?;
     let actual = actual.parse::<i64>().ok()?;
     let productivity = productivity.parse::<i64>().ok()?;
-    if !(1..=1440).contains(&actual) || !(0..=100).contains(&productivity) {
+    if !(0..=1440).contains(&actual)
+        || !(0..=100).contains(&productivity)
+        || (actual == 0 && productivity != 0)
+    {
         return None;
     }
     let title = if suffix.is_empty() {
@@ -3315,10 +3368,13 @@ fn parse_day_log(date: NaiveDate, content: &str) -> DayStats {
             };
             stats.work_minutes += actual;
             stats.unproductive_hundredths += actual * (100 - productivity);
-            if let Some(title) = title.and_then(normalized_title).or(task.take()) {
-                stats.worked_tasks.insert(title);
+            let title = title.and_then(normalized_title).or(task.take());
+            if actual > 0 {
+                if let Some(title) = title {
+                    stats.worked_tasks.insert(title);
+                }
+                stats.sessions_completed += 1;
             }
-            stats.sessions_completed += 1;
             stats.session_ends.push(at);
         } else if event.starts_with("break_start:") {
             if let (Some(at), Some(minutes)) = (
@@ -3471,6 +3527,93 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database and test config"]
+    async fn existing_android_installs_can_resync_after_ack() -> anyhow::Result<()> {
+        let pool =
+            crate::db::create_pool(&std::env::var("ANTIROT_MIGRATION_TEST_DATABASE_URL")?).await?;
+        crate::db::migrate(&pool).await?;
+        let state = AppState {
+            config: crate::config::Config::from_env()?,
+            pool: pool.clone(),
+            rate_limiter: Default::default(),
+            chat_concurrency: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            speech_concurrency: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let db = pool.get().await?;
+        let user = Uuid::new_v4().to_string();
+        db.execute(
+            "INSERT INTO users (id,email) VALUES ($1,$2)",
+            &[&user, &format!("{user}@test.invalid")],
+        )
+        .await?;
+        let mut devices = vec![];
+        for platform in ["android", "android", "ios"] {
+            let id = Uuid::new_v4().to_string();
+            let token = Uuid::new_v4().to_string();
+            db.execute("INSERT INTO devices (device_id,user_id,platform,app_version,api_token_hash,notification_capability,usage_capability)
+                VALUES ($1,$2,$3,'0.1.1',$4,'granted','granted')", &[&id,&user,&platform,&token_hash(&token)]).await?;
+            devices.push((id, token));
+        }
+        let (ok, msg) = run_tool_for_test(
+            &pool,
+            &state.config,
+            &user,
+            "start_session",
+            json!({"task_id":"Write the first paragraph","estimated_minutes":20}),
+            false,
+        )
+        .await;
+        assert!(ok, "{msg:?}");
+        db.execute(
+            "UPDATE alarms SET status='scheduled',scheduled_local_id=id WHERE device_id IN
+            (SELECT device_id FROM devices WHERE user_id=$1)",
+            &[&user],
+        )
+        .await?;
+        for (index, (id, token)) in devices.iter().enumerate() {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {token}").parse()?);
+            let rows = db
+                .query(
+                    "SELECT id,fire_at FROM alarms WHERE device_id=$1 ORDER BY fire_at",
+                    &[id],
+                )
+                .await?;
+            let first: String = rows[0].get(0);
+            let mut request = json!({"deviceId":id, "at":Utc::now(),"action":"ack"});
+            // The release APK preserves the schedule, even after an in-place upgrade
+            // where the registered app version still says 0.1.1.
+            if index == 1 {
+                request["preservesWorkReminders"] = json!(true);
+            }
+            let Json(result) = record_alarm_action(
+                State(state.clone()),
+                headers,
+                Path((first, "ack".into())),
+                Json(serde_json::from_value(request)?),
+            )
+            .await?;
+            assert!(result.cancelled_series_ids.is_empty());
+            let next = db
+                .query(lease_pending_alarms_query(), &[id, &200i64, &"new-lease"])
+                .await?;
+            if index == 0 {
+                assert_eq!(next.len(), 60);
+                for job in next {
+                    assert!(rows[1..].iter().any(|r| r.get::<_, &str>(0)
+                        == job.get::<_, &str>("id")
+                        && r.get::<_, DateTime<Utc>>(1) == job.get::<_, DateTime<Utc>>("fire_at")));
+                }
+            } else {
+                assert!(next.is_empty());
+            }
+        }
+        db.execute("DELETE FROM users WHERE id=$1", &[&user])
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires ANTIROT_MIGRATION_TEST_DATABASE_URL pointing to disposable PostgreSQL"]
     async fn speech_quota_bounds_the_first_reservation() -> anyhow::Result<()> {
         let database_url = std::env::var("ANTIROT_MIGRATION_TEST_DATABASE_URL")?;
@@ -3570,7 +3713,7 @@ mod tests {
     }
 
     #[test]
-    fn acknowledgement_cancels_the_whole_alarm_generation() {
+    fn generation_cancellation_is_fenced_to_the_exact_series() {
         let query = acknowledge_alarm_generation_query();
         assert!(query.contains("series_id"), "{query}");
         assert!(query.contains("generation"), "{query}");

@@ -76,6 +76,15 @@ async fn main() -> Result<()> {
     spawn_nightly_distillation_worker(state.clone());
     spawn_memory_index_worker(state.clone());
     spawn_alarm_wake_worker(state.clone());
+    let reminder_pool = state.pool.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(err) = llm::refill_work_alarms(&reminder_pool).await {
+                warn!(error = %err, "🔴 FALLBACK: work alarm refill deferred - Reason: schedule update failed - Impact: existing alarms remain in place and refill retries in one minute");
+            }
+            sleep(Duration::from_secs(60)).await;
+        }
+    });
     let app = Router::new()
         .merge(routes::router())
         .layer(cors)

@@ -7,7 +7,7 @@ Antirot is a voice and text accountability coach for people with ADHD. It helps 
 Suppose you tell the coach, “I need to finish my app.” It asks for a specific first step and a time commitment. Once you choose “write the first onboarding test in 20 minutes,” the coach can start a timed session and schedule reminders on your registered devices.
 
 - **During the session**, you can extend the timer, ask for a break or save an unrelated idea for later. The coach considers elapsed time and the reason for stopping.
-- **At check-in**, the coach asks how much time you spent focused. It uses your answer to suggest another task or a break. The timer alone cannot tell how much work you did.
+- **At check-in**, “I’m awake” silences one work alarm. Reminders repeat every five minutes until you tell the coach what you did and how many minutes you focused. You can report zero minutes and leave the task open. The phone syncs to receive more reminders and clear the remaining ones after check-in.
 - **Across sessions**, the coach can recall goals, routines and past work. It uses these details to make suggestions specific to your day.
 
 ## How the coach takes action

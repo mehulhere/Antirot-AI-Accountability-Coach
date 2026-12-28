@@ -10,7 +10,7 @@ public class CoachQuickAction {
     );
     private static final CoachQuickAction DONE = new CoachQuickAction(
             "Finish work block",
-            "Done. I finished the current work block. Log it and tell me the next move."
+            "I want to finish this work block. Ask me what I did and for how many minutes before logging it."
     );
 
     public final String title;

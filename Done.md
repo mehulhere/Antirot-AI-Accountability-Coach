@@ -1,5 +1,7 @@
 # Done
 
+- Verified single work-alarm acknowledgement and reboot restoration in Robolectric API 35, plus five-minute renewal, outage recovery and check-in cancellation against disposable PostgreSQL. Physical-device delivery remains untested.
+
 - Verified signed v0.1.0 on an Android 15 emulator. It cold-started twice and opened Google sign-in. Account login on a physical device remains untested.
 - Manually verify `/override`, `/vacation`, natural chat tool use, protected edit flow, cron reminders, and loud alarm fallback in a backend app flow.
 - Manually verify `start_sleep`, good morning auto-wake logging, sleep-debt calculation, normal alarm fallback, and hidden-buffer loud wake escalation in a backend app flow.

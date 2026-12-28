@@ -441,39 +441,57 @@ async function main() {
             `/v1/alarms/pending?deviceId=${encodeURIComponent(acknowledgementFixture.deviceId)}&reconcile=true&limit=200`,
             { headers: authHeaders(acknowledgementFixture.deviceToken) }
         );
-        const acknowledged = acknowledgementGeneration.alarms[0];
+        const jobs = acknowledgementGeneration.alarms.sort((a,b) => Date.parse(a.fireAt) - Date.parse(b.fireAt));
+        const [firstWork, secondWork] = jobs;
+        const deviceId = acknowledgementFixture.deviceId;
+        const headers = authHeaders(acknowledgementFixture.deviceToken);
+        const activeJobs = () => api(backend.baseUrl,
+            `/v1/alarms/pending?deviceId=${encodeURIComponent(deviceId)}&preview=true&limit=200`, { headers });
+        const syncJobs = () => api(backend.baseUrl,
+            `/v1/alarms/pending?deviceId=${encodeURIComponent(deviceId)}&reconcile=true&limit=200`, { headers });
+        const ackWork = (alarm, action = "ack") => api(backend.baseUrl, `/v1/alarms/${encodeURIComponent(alarm.id)}/${action}`, {
+            method: "POST", headers,
+            body: JSON.stringify({ deviceId, action, at: new Date().toISOString() })
+        });
+        assert.equal(jobs.length, 61);
+        assert.equal(Date.parse(secondWork.fireAt) - Date.parse(firstWork.fireAt), 300000);
+        assert.equal(Date.parse(firstWork.expiresAt), Date.parse(secondWork.fireAt));
+        assert.deepEqual(jobs.slice(0,3).map(job => job.severity), ["normal","normal","loud"]);
         await api(backend.baseUrl, "/v1/alarms/reconcile", {
-            method: "POST",
-            headers: authHeaders(acknowledgementFixture.deviceToken),
+            method: "POST", headers,
             body: JSON.stringify({
-                deviceId: acknowledgementFixture.deviceId,
-                scheduled: [{
-                    alarmId: acknowledged.id,
-                    deliveryToken: acknowledged.deliveryToken,
-                    localAlarmId: `notification:${acknowledged.id}`
-                }],
-                cancelledSeriesIds: []
+                deviceId,
+                scheduled: jobs.slice(0,2).map(job => ({
+                    alarmId: job.id, deliveryToken: job.deliveryToken, localAlarmId: `notification:${job.id}`
+                })), cancelledSeriesIds: []
             })
         });
-        await api(backend.baseUrl, `/v1/alarms/${encodeURIComponent(acknowledged.id)}/ack`, {
-            method: "POST",
-            headers: authHeaders(acknowledgementFixture.deviceToken),
-            body: JSON.stringify({
-                deviceId: acknowledgementFixture.deviceId,
-                action: "ack",
-                at: new Date().toISOString()
-            })
+        for (const action of ["ack", "ack", "clear", "stop", "dismiss"]) {
+            const response = await ackWork(firstWork, action);
+            assert.deepEqual(response.cancelledSeriesIds, []);
+            assert.equal(response.status, "acknowledged");
+        }
+        const afterAck = await activeJobs();
+        assert.deepEqual(afterAck.map(job => job.id), jobs.slice(1).map(job => job.id));
+        assert.equal(afterAck[0].fireAt, secondWork.fireAt);
+        assert.deepEqual((await syncJobs()).cancellations, []);
+        assertState(await snapshot(backend.baseUrl, acknowledgementFixture.userId, deviceId), "working");
+        pass("ALARM-DB-05 work acknowledgement silences only the selected alarm and preserves all 60 siblings across retries");
+
+        // No productivity is still an honest check-in. It must not earn a task.
+        const noProgress = await runTool(backend.baseUrl, acknowledgementFixture.userId, "end_session", {
+            actual_minutes: 0, productive_level: 0, activity_quote: "I watched Reels", duration_quote: "zero minutes"
         });
-        const acknowledgementTombstones = await api(
-            backend.baseUrl,
-            `/v1/alarms/pending?deviceId=${encodeURIComponent(acknowledgementFixture.deviceId)}&reconcile=true&limit=200`,
-            { headers: authHeaders(acknowledgementFixture.deviceToken) }
-        );
-        const acknowledgedSeries = acknowledgementTombstones.cancellations.find(
-            (entry) => entry.seriesId === acknowledged.seriesId
-        );
-        assert.equal(acknowledgedSeries.localAlarmIds.length, 0, "acknowledged local alarm is already handled and unscheduled siblings need no local cancellation");
-        pass("ALARM-DB-05 acknowledgement cancels every sibling in the exact generation");
+        assert.equal(noProgress.ok, true, noProgress.result);
+        assertState(noProgress.snapshot, "idle");
+        const workTombstone = (await syncJobs()).cancellations.find(entry => entry.seriesId === firstWork.seriesId);
+        assert.deepEqual(workTombstone.localAlarmIds, [`notification:${secondWork.id}`]);
+        await ackWork(secondWork);
+        assert.ok((await syncJobs()).cancelledSeriesIds.includes(firstWork.seriesId), "late ack must preserve cancellation");
+        const zeroStats = await api(backend.baseUrl, "/v1/stats", { headers });
+        assert.equal(zeroStats.today.tasksDone, 0);
+        assert.equal(zeroStats.today.workMinutes, 0);
+        pass("ALARM-DB-06 a reported zero ends the work reminder series without crediting the task");
 
         for (const staleAlarm of acknowledgementGeneration.alarms.slice(0, 2)) {
             await assert.rejects(api(backend.baseUrl, `/v1/alarms/${encodeURIComponent(staleAlarm.id)}/snooze`, {
@@ -487,7 +505,9 @@ async function main() {
                 })
             }), /HTTP 409/u);
         }
-        assertNoAlarms(await snapshot(backend.baseUrl, acknowledgementFixture.userId, acknowledgementFixture.deviceId));
+        const afterStaleActions = await activeJobs();
+        assert.equal(afterStaleActions.length, 61);
+        assert.ok(afterStaleActions.every(job => job.kind === "idle_alarm"));
         pass("Stale snoozes cannot resurrect acknowledged or cancelled alarms");
 
         const backlogFixture = await resetFixture(backend.baseUrl, "cancellation-backlog", { runtimeState: "idle" });
@@ -683,11 +703,11 @@ async function main() {
         pass("UF-10 wake_up_alarm enters sleeping");
 
         result = await runTool(backend.baseUrl, fixture.userId, "end_session", {
-            actual_minutes: 0,
+            actual_minutes: -1,
             productive_level: 0
         });
-        assert.equal(result.ok, false, "zero-minute end_session must be rejected");
-        assert.match(result.result, /actual_minutes must be between 1 and 1440/u);
+        assert.equal(result.ok, false, "negative end_session time must be rejected");
+        assert.match(result.result, /actual_minutes must be between 0 and 1440/u);
         assertState(result.snapshot, "sleeping");
         assertAlarmFamily(result.snapshot, "wake_alarm");
         await assertUnchanged(result.snapshot);

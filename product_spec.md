@@ -348,9 +348,9 @@ The system extracts:
 
 Upon starting a session:
 - The system automatically registers a work timer/alarm at the target work duration.
-- It automatically schedules additional reminder/escalation alarms every 5 minutes following the duration, continuing for up to 5 hours.
-- The first 2 alarms in this sequence are silent (normal severity), and all subsequent alarms are loud.
-- When `end_session` is called, all pending session alarms are automatically deleted.
+- Work reminders repeat every 5 minutes until the user reports what happened and how many minutes they focused. “I’m awake” silences only the current work alarm.
+- The first two work alarms use normal severity. Subsequent work alarms are loud.
+- A successful `end_session` cancels remaining work reminders. Devices apply the cancellation at sync.
 
 ---
 
@@ -432,9 +432,9 @@ Purpose:
 
 Work Session Alarm Auto-Set and Auto-Delete:
 - When a user starts a work session, a series of alarms is automatically scheduled on the paired device.
-- The first alarm matches the session target duration. Additional alarms are scheduled every 5 minutes after that, continuing for up to 5 hours.
-- The first two alarms are silent (normal severity), while subsequent alarms are loud.
-- When the `end_session` tool is called (or if the user finishes early), all pending session alarms are automatically deleted.
+- The first alarm fires at the work deadline. The backend replenishes five-minute reminders while the session remains active. “I’m awake” leaves future reminders scheduled.
+- The first two alarms use normal severity. Later alarms are loud.
+- The coach needs the activity and focused minutes to end the session. Zero minutes is valid and leaves the work unfinished. Once the check-in is logged, the app clears pending work alarms on sync.
 
 ---
 

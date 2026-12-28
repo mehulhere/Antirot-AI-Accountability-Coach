@@ -1,7 +1,9 @@
 package com.mehulhere.antirot;
 
+import com.mehulhere.antirot.AntirotApiClient.AlarmActionResult;
 import com.mehulhere.antirot.AntirotApiClient.GoogleLogin;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -48,8 +50,38 @@ public final class AndroidRegressionTest {
         }
     }
 
+    private static void alarmAcknowledgement() throws Exception {
+        for (String kind : new String[]{"session_alarm", "session_overdue", "wake_alarm", "break_alarm", "idle_alarm"}) {
+            AlarmJob alarm = new AlarmJob("ring", kind, "series", 7L, null, "loud", "Alarm", "", 1L, true);
+            boolean work = kind.startsWith("session_");
+            check(alarm.isWorkReminder() == work, "work controls for " + kind);
+            JSONObject response = new JSONObject().put("ok", true).put("status", "acknowledged").put("alarmId", alarm.id);
+            check(AlarmActionResult.parse(alarm, response.toString()) ==
+                    (work ? AlarmActionResult.CURRENT_ONLY : AlarmActionResult.GENERATION), "legacy response for " + kind);
+            JSONArray cancelled = new JSONArray();
+            response.put("cancelledSeriesIds", cancelled);
+            check(AlarmActionResult.parse(alarm, response.toString()) == AlarmActionResult.CURRENT_ONLY, "empty cancellations");
+            cancelled.put("unrelated");
+            check(AlarmActionResult.parse(alarm, response.toString()) == AlarmActionResult.CURRENT_ONLY, "unrelated series");
+            cancelled.put(alarm.seriesId);
+            check(AlarmActionResult.parse(alarm, response.toString()) == AlarmActionResult.GENERATION, "cancelled generation");
+            response.put("status", "pending");
+            check(AlarmActionResult.parse(alarm, response.toString()) == AlarmActionResult.GENERATION, "snooze replacement");
+            for (Object[] invalid : new Object[][]{{"ok", false}, {"alarmId", "other"}, {"cancelledSeriesIds", "private"}}) {
+                try {
+                    AlarmActionResult.parse(alarm, new JSONObject(response.toString())
+                            .put((String) invalid[0], invalid[1]).toString());
+                    throw new AssertionError("Accepted invalid action response: " + invalid[0]);
+                } catch (IllegalStateException expected) {
+                    check(!expected.getMessage().contains("private"), "private response in UI error");
+                }
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         googleReauthentication();
+        alarmAcknowledgement();
         JSONObject wire = new JSONObject().put("id", "local-test-server")
                 .put("kind", "test").put("seriesId", "explicit-local-test-server")
                 .put("generation", 2).put("requiresAcknowledgement", false);

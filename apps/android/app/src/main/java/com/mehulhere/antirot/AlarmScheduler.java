@@ -173,11 +173,15 @@ public class AlarmScheduler {
         cancelSeries(seriesIds, null);
     }
 
-    void cancelGeneration(AlarmJob alarm) {
+    void applyAction(AlarmJob alarm, AntirotApiClient.AlarmActionResult result) {
         synchronized (LOCK) {
-            AlarmJob current = storedAlarm(alarm.id);
-            if (current != null && !current.sameSchedule(alarm)) return;
-            cancelSeries(java.util.Collections.singleton(alarm.seriesId), alarm.generation);
+            if (result == AntirotApiClient.AlarmActionResult.GENERATION) {
+                AlarmJob current = storedAlarm(alarm.id);
+                if (current != null && !current.sameSchedule(alarm)) return;
+                cancelSeries(java.util.Collections.singleton(alarm.seriesId), alarm.generation);
+            } else if (isTracked(alarm)) {
+                cancelAlarm(alarm.id);
+            }
         }
     }
 

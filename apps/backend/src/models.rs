@@ -211,6 +211,8 @@ pub struct AlarmJob {
 #[serde(rename_all = "camelCase")]
 pub struct AlarmActionRequest {
     pub device_id: String,
+    #[serde(default)]
+    pub preserves_work_reminders: bool,
     pub action: String,
     pub at: DateTime<Utc>,
     pub minutes: Option<i32>,

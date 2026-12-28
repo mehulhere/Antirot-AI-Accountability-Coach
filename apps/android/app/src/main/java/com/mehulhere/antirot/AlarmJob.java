@@ -89,6 +89,10 @@ public class AlarmJob {
         );
     }
 
+    boolean isWorkReminder() {
+        return "session_alarm".equals(kind) || "session_overdue".equals(kind);
+    }
+
     public boolean isLocalTest() {
         return "test".equals(kind) && id != null && id.startsWith("local-test-")
                 && "local-test".equals(seriesId);

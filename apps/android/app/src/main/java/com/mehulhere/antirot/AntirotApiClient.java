@@ -52,7 +52,7 @@ public class AntirotApiClient {
             JSONObject body = new JSONObject();
             body.put("deviceId", deviceId);
             body.put("platform", "android");
-            body.put("appVersion", "0.1.0");
+            body.put("appVersion", BuildConfig.VERSION_NAME);
             body.put("notificationCapability", "foreground_alarm");
             body.put("usageCapability", "recent_summary");
             String text = request("POST", "/v1/devices/register", body);
@@ -125,28 +125,52 @@ public class AntirotApiClient {
         }, callback);
     }
 
-    interface AlarmActionCallback {
-        void complete(boolean inactive, String failure);
+    enum AlarmActionResult {
+        INACTIVE, CURRENT_ONLY, GENERATION;
+
+        static AlarmActionResult parse(AlarmJob alarm, String response) {
+            try {
+                JSONObject json = new JSONObject(response);
+                if (!Boolean.TRUE.equals(json.opt("ok")) || !alarm.id.equals(json.opt("alarmId"))) {
+                    throw new IllegalStateException("Invalid alarm action confirmation");
+                }
+                // An explicit empty list preserves later reminders. Older servers may omit it.
+                if (!json.has("cancelledSeriesIds")) {
+                    return alarm.isWorkReminder() ? CURRENT_ONLY : GENERATION;
+                }
+                return stringList(json.getJSONArray("cancelledSeriesIds")).contains(alarm.seriesId)
+                        ? GENERATION : CURRENT_ONLY;
+            } catch (org.json.JSONException invalid) {
+                // JSONException can include the response body. Keep it out of the error shown on screen.
+                throw new IllegalStateException("Invalid alarm action confirmation");
+            }
+        }
     }
 
-    void acknowledge(String alarmId, String action, int minutes, AlarmActionCallback callback) {
+    interface AlarmActionCallback {
+        void complete(AlarmActionResult result, String failure);
+    }
+
+    void acknowledge(AlarmJob alarm, String action, int minutes, AlarmActionCallback callback) {
         runAsync(() -> {
+            String alarmId = alarm.id;
             JSONObject body = new JSONObject();
             body.put("deviceId", deviceId);
             body.put("action", action);
+            if (alarm.isWorkReminder()) body.put("preservesWorkReminders", true);
             body.put("at", IsoDates.now());
             if (minutes > 0) {
                 body.put("minutes", minutes);
             }
             if (".".equals(alarmId) || "..".equals(alarmId)) throw new IllegalArgumentException("Invalid alarm ID");
             try {
-                request("POST", "/v1/alarms/" + android.net.Uri.encode(alarmId) + "/" + action, body);
-                callback.complete(false, null);
+                String response = request("POST", "/v1/alarms/" + android.net.Uri.encode(alarmId) + "/" + action, body);
+                callback.complete(AlarmActionResult.parse(alarm, response), null);
             } catch (HttpError error) {
                 if (!error.isTerminalAlarmAction(action)) throw error;
-                callback.complete(true, null);
+                callback.complete(AlarmActionResult.INACTIVE, null);
             }
-        }, failure -> callback.complete(false, failure));
+        }, failure -> callback.complete(null, failure));
     }
 
     // Called on the WorkManager thread so the lease, adapter changes and confirmation

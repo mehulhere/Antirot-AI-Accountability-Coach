@@ -86,6 +86,12 @@ struct StartSessionInput {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EndSessionInput {
+    // Old already-committed tool outcomes and the internal test adapter can
+    // still be decoded. New chat calls must substantiate both parts below.
+    #[serde(default)]
+    activity_quote: String,
+    #[serde(default)]
+    duration_quote: String,
     actual_minutes: i64,
     productive_level: i64,
 }
@@ -383,7 +389,10 @@ fn decode_tool_input(name: &str, args: &str) -> Result<ToolInput, String> {
         }
         "end_session" => {
             let input: EndSessionInput = parse_tool_args(name, args)?;
-            validate_range("actual_minutes", input.actual_minutes, 1, 1_440)?;
+            validate_range("actual_minutes", input.actual_minutes, 0, 1_440)?;
+            if input.actual_minutes == 0 && input.productive_level != 0 {
+                return Err("A zero-minute check-in cannot claim productive work".into());
+            }
             validate_range("productive_level", input.productive_level, 0, 100)?;
             Ok(ToolInput::EndSession(input))
         }
@@ -737,6 +746,67 @@ fn claim_outbox_query() -> &'static str {
      FROM candidates
      WHERE outbox.id = candidates.id
      RETURNING outbox.id, outbox.effect_kind"
+}
+
+// Minutes can be reported in a follow-up. Only the user's own words in the
+// active work session count, never a plan, an alarm timestamp or a coach reply.
+fn reported_both(input: &EndSessionInput, reports: &[String]) -> bool {
+    let activity = input.activity_quote.trim().to_lowercase();
+    let duration = input.duration_quote.trim().to_lowercase();
+    if !activity.chars().any(char::is_alphabetic)
+        || !duration.chars().any(char::is_alphanumeric)
+        || duration.contains(&activity)
+    {
+        return false;
+    }
+    // Reject a different minute count when the user gave it as a number.
+    // Natural durations (e.g. "half an hour") are interpreted by the coach.
+    let digits = duration
+        .trim_end_matches(|c: char| c.is_ascii_punctuation())
+        .trim_end_matches(|c: char| c.is_alphabetic())
+        .trim_end();
+    let unit = duration[digits.len()..]
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_punctuation());
+    if matches!(unit, "" | "m" | "min" | "mins" | "minute" | "minutes") {
+        if let Ok(minutes) = digits.parse::<i64>() {
+            if minutes != input.actual_minutes {
+                return false;
+            }
+        }
+    }
+    let said = |quote: &str| {
+        reports.iter().any(|line| {
+            line.match_indices(quote).any(|(start, _)| {
+                // A quote of "5 minutes" must not match "25 minutes".
+                let end = start + quote.len();
+                !(quote.starts_with(|c: char| c.is_ascii_digit())
+                    && line[..start].ends_with(|c: char| c.is_ascii_digit())
+                    || quote.ends_with(|c: char| c.is_ascii_digit())
+                        && line[end..].starts_with(|c: char| c.is_ascii_digit()))
+            })
+        })
+    };
+    said(&activity) && said(&duration)
+}
+
+async fn has_session_report<C: GenericClient + Sync>(
+    client: &C,
+    user: &str,
+    input: &EndSessionInput,
+) -> AppResult<bool> {
+    let rows = client.query(
+        "SELECT m.content FROM chat_messages m JOIN user_runtime_states r ON r.user_id=m.user_id
+         WHERE m.user_id=$1 AND m.role='user' AND m.is_visible AND m.content IS NOT NULL
+           AND r.state='working' AND m.created_at >= r.entered_at
+         ORDER BY m.created_at DESC, m.id DESC LIMIT 20",
+        &[&user],
+    ).await?;
+    let reports: Vec<_> = rows
+        .iter()
+        .map(|row| row.get::<_, &str>(0).to_lowercase())
+        .collect();
+    Ok(reported_both(input, &reports))
 }
 
 async fn recover_incomplete_tool_batch(
@@ -1702,6 +1772,16 @@ async fn chat_with_coach_inner(
         };
         client = pool.get().await?;
 
+        // Ask a follow-up before persisting or executing any part of a proposed
+        // batch. In particular, do not check off a task next to a premature end.
+        for tool in decoded_tool_batch.iter().flatten() {
+            if let ToolInput::EndSession(report) = tool {
+                if !has_session_report(&**client, user_id, report).await? {
+                    return Ok("What did you actually do, and how many minutes did you focus? Zero is a valid answer.".into());
+                }
+            }
+        }
+
         let reply = if decoded_tool_batch.is_none() {
             Some(final_reply(
                 last_curated_reply.as_deref(),
@@ -1959,7 +2039,7 @@ fn user_facing_tool_result(
         "patch_file" => "First task now: name the exact concrete slice: file, screen, or test case, then give it 10 clean minutes.".to_string(),
         "start_session" => start_session_reply(tool_arguments, user_message),
         "extend_session" => "Extra time granted. Spend it cleanly; check-in still wants evidence.".to_string(),
-        "end_session" if actual_minutes_from_tool_arguments(tool_arguments).unwrap_or(0) <= 0 => "How many minutes were actually productive? I am not ending this on a zero-minute shrug; give me the raw proof.".to_string(),
+        "end_session" if actual_minutes_from_tool_arguments(tool_arguments).unwrap_or(0) <= 0 => "Zero focused minutes logged. The task is still unfinished. What pulled you away, and what could you try for five minutes?".to_string(),
         "end_session" => "That round is done. Choose the next move now: another focused run, a real break, sleep, or a plan update.".to_string(),
         "start_break" => {
             let duration_minutes = serde_json::from_str::<Value>(tool_arguments)
@@ -2650,20 +2730,11 @@ async fn apply_runtime_transition<C: GenericClient + Sync>(
                 .and_then(|date| date.parse::<DateTime<Utc>>().ok())
                 .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(minutes));
             metadata["ends_at"] = json!(deadline);
+            metadata["repeat_until_checkin"] = json!(true);
             match schedule_alarm_series(
                 client,
                 user_id,
-                AlarmSeriesSpec {
-                    kind: AlarmKind::SessionAlarm,
-                    series_id: series_id.as_deref().expect("working has an alarm series"),
-                    generation,
-                    id_prefix: "alarm_session",
-                    first_fire_at: deadline,
-                    window_minutes: 300,
-                    normal_title: "Work Session Finished",
-                    loud_title: "WORK SESSION ESCALATION",
-                    message: "Antirot Coach: Finish your session and check in now!",
-                },
+                work_alarms(series_id.as_deref().expect("working has an alarm series"), generation, deadline),
             )
             .await
             {
@@ -2688,6 +2759,7 @@ async fn apply_runtime_transition<C: GenericClient + Sync>(
                     id_prefix: "alarm_break",
                     first_fire_at: Utc::now() + chrono::Duration::minutes(minutes),
                     window_minutes: 300,
+                    continuation: false,
                     normal_title: "Break Finished",
                     loud_title: "BREAK OVER ESCALATION",
                     message: "Antirot Coach: Break is over. Discuss whether you are returning to work or taking a real recovery break.",
@@ -2715,6 +2787,7 @@ async fn apply_runtime_transition<C: GenericClient + Sync>(
                     id_prefix: "alarm_wake",
                     first_fire_at: deadline,
                     window_minutes: 300,
+                    continuation: false,
                     normal_title: "Wake Up Alarm",
                     loud_title: "WAKE UP ESCALATION",
                     message: "Antirot Coach: Wake up and check in now!",
@@ -2742,6 +2815,7 @@ async fn apply_runtime_transition<C: GenericClient + Sync>(
                     id_prefix: "alarm_idle",
                     first_fire_at: Utc::now() + chrono::Duration::minutes(5),
                     window_minutes: 300,
+                    continuation: false,
                     normal_title: "Idle Check-In",
                     loud_title: "IDLE ESCALATION",
                     message: "Antirot Coach: You are idle. Choose work, sleep, vacation, or discuss a proper break.",
@@ -2796,9 +2870,96 @@ struct AlarmSeriesSpec<'a> {
     id_prefix: &'a str,
     first_fire_at: DateTime<Utc>,
     window_minutes: i64,
+    continuation: bool,
     normal_title: &'a str,
     loud_title: &'a str,
     message: &'a str,
+}
+
+fn work_alarms(
+    series_id: &str,
+    generation: i64,
+    first_fire_at: DateTime<Utc>,
+) -> AlarmSeriesSpec<'_> {
+    AlarmSeriesSpec {
+        kind: AlarmKind::SessionAlarm,
+        series_id,
+        generation,
+        first_fire_at,
+        id_prefix: "alarm_session",
+        window_minutes: 300,
+        continuation: false,
+        normal_title: "Work session check-in",
+        loud_title: "Work check-in overdue",
+        message:
+            "What did you get done, and how many minutes did you focus? Check in with your coach.",
+    }
+}
+
+// Refill the existing generation, never a new series. Lock in the same order as
+// coach actions, then reread the tail in case a check-in or extension won.
+pub(crate) async fn refill_work_alarms(pool: &Pool) -> AppResult<()> {
+    let mut client = pool.get().await?;
+    let candidates = client
+        .query(
+            "SELECT r.user_id FROM user_runtime_states r
+         JOIN alarms a ON a.series_id=r.alarm_series_id AND a.generation=r.alarm_generation
+         JOIN devices d ON d.device_id=a.device_id AND d.user_id=r.user_id
+         WHERE r.state='working' AND r.metadata->>'repeat_until_checkin'='true'
+           AND a.kind='session_alarm'
+         GROUP BY r.user_id HAVING bool_and(a.status <> 'cancelled')
+           AND max(a.fire_at) <= now() + interval '1 hour'
+         ORDER BY max(a.fire_at) LIMIT 50",
+            &[],
+        )
+        .await?;
+    for row in candidates {
+        let user: String = row.get("user_id");
+        let tx = client.transaction().await?;
+        crate::db::lock_account(&*tx, &user).await?;
+        extend_work_window(&*tx, &user, Utc::now()).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+async fn extend_work_window<C: GenericClient + Sync>(
+    client: &C,
+    user: &str,
+    now: DateTime<Utc>,
+) -> AppResult<()> {
+    let Some(row) = client
+        .query_opt(
+            "SELECT r.alarm_series_id, r.alarm_generation, max(a.fire_at) AS last_fire
+         FROM user_runtime_states r
+         JOIN alarms a ON a.series_id=r.alarm_series_id AND a.generation=r.alarm_generation
+         JOIN devices d ON d.device_id=a.device_id AND d.user_id=r.user_id
+         WHERE r.user_id=$1 AND r.state='working' AND r.metadata->>'repeat_until_checkin'='true'
+           AND a.kind='session_alarm'
+         GROUP BY r.alarm_series_id,r.alarm_generation HAVING bool_and(a.status <> 'cancelled')",
+            &[&user],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let tail: DateTime<Utc> = row.get("last_fire");
+    if tail > now + chrono::Duration::hours(1) {
+        return Ok(());
+    }
+    // Stay on the original five-minute boundaries even after server downtime.
+    // Never enqueue a burst of missed reminders.
+    let slots = (now - tail).num_seconds().max(0) / 300 + 1;
+    let next = tail + chrono::Duration::minutes(slots * 5);
+    let mut series = work_alarms(
+        row.get("alarm_series_id"),
+        row.get("alarm_generation"),
+        next,
+    );
+    series.continuation = true;
+    series.window_minutes = 235; // 48 additional reminders including the first
+    schedule_alarm_series(client, user, series).await?;
+    Ok(())
 }
 
 async fn schedule_alarm_series<C>(
@@ -2820,7 +2981,11 @@ where
     for row in &devices {
         let dev_id: String = row.get("device_id");
         for offset in (0..=spec.window_minutes).step_by(5) {
-            let severity = if offset <= 5 { "normal" } else { "loud" };
+            let severity = if !spec.continuation && offset <= 5 {
+                "normal"
+            } else {
+                "loud"
+            };
             let alarm_id = format!(
                 "{}_{}_{}",
                 spec.id_prefix,
@@ -2828,7 +2993,13 @@ where
                 Uuid::new_v4().simple()
             );
             let fire_at = spec.first_fire_at + chrono::Duration::minutes(offset);
-            let expires_at = fire_at + chrono::Duration::hours(2);
+            // A late phone should only present the current five-minute slot.
+            let expires_at = fire_at
+                + if spec.kind == AlarmKind::SessionAlarm {
+                    chrono::Duration::minutes(5)
+                } else {
+                    chrono::Duration::hours(2)
+                };
             let title = if severity == "loud" {
                 spec.loud_title
             } else {
@@ -2946,6 +3117,13 @@ async fn execute_tool_batch_atomically(
                             return Err(AppError::Conflict(
                                 "The work session changed after this action was requested".into(),
                             ));
+                        }
+                    }
+                    if let ToolInput::EndSession(report) = &decoded {
+                        // Check again under the account lock, including recovered
+                        // batches from before the check-in contract changed.
+                        if !has_session_report(&transaction, user_id, report).await? {
+                            return Err(AppError::Conflict("Please check in with what you did and how many minutes you focused.".into()));
                         }
                     }
                     execute_decoded_tool(
@@ -3930,14 +4108,16 @@ fn get_tool_definitions() -> Value {
             "type": "function",
             "function": {
                 "name": "end_session",
-                "description": "Concludes the current accountability work session after the coach has conversationally confirmed the user is stopping.",
+                "description": "End work only after the user has reported what they actually did and how long they focused. Quote both parts from their messages during this session. Ask for any missing part first.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "actual_minutes": { "type": "integer", "description": "Actual duration spent in minutes." },
+                        "activity_quote": { "type": "string", "description": "Exact words describing what actually happened, including distraction or no progress. Do not quote a plan or a generic completion." },
+                        "duration_quote": { "type": "string", "description": "Separate exact words reporting time actually focused, including an explicit zero." },
+                        "actual_minutes": { "type": "integer", "description": "The user's reported focused minutes, never the estimate or time elapsed. Use 0 with productive_level 0 for no work." },
                         "productive_level": { "type": "integer", "description": "Productive rating from 0 to 100." }
                     },
-                    "required": ["actual_minutes", "productive_level"]
+                    "required": ["activity_quote", "duration_quote", "actual_minutes", "productive_level"]
                 }
             }
         },
@@ -4149,6 +4329,197 @@ mod tests {
             .await?
             .is_none());
         transaction.rollback().await?;
+        Ok(())
+    }
+
+    #[test]
+    fn work_reports_need_both_quotes_and_consistent_minutes() {
+        let mut report = EndSessionInput {
+            activity_quote: "I wrote a paragraph".into(),
+            duration_quote: "5 minutes".into(),
+            actual_minutes: 5,
+            productive_level: 90,
+        };
+        let first = "i wrote a paragraph".to_owned();
+        assert!(!reported_both(&report, &["i'm awake".into()]));
+        assert!(!reported_both(
+            &report,
+            &[first.clone(), "25 minutes".into()]
+        ));
+        assert!(!reported_both(&report, &["5 minutes".into()]));
+        assert!(reported_both(&report, &[first.clone(), "5 minutes".into()]));
+        report.actual_minutes = 25;
+        assert!(!reported_both(&report, &[first, "5 minutes".into()]));
+        report.activity_quote = "scrolled reels".into();
+        report.duration_quote = "zero minutes".into();
+        report.actual_minutes = 0;
+        report.productive_level = 0;
+        assert!(reported_both(
+            &report,
+            &["i scrolled reels and focused for zero minutes".into()]
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable PostgreSQL in DATABASE_URL and test admin/device tokens"]
+    async fn work_reminders_roll_forward_until_an_evidenced_checkin() -> anyhow::Result<()> {
+        let config = Config::from_env()?;
+        let pool = crate::db::create_pool(&config.database_url).await?;
+        crate::db::migrate(&pool).await?;
+        let user = Uuid::new_v4().to_string();
+        let client = pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO users (id,email) VALUES ($1,$2)",
+                &[&user, &format!("{user}@test.invalid")],
+            )
+            .await?;
+        client.execute("INSERT INTO devices (device_id,user_id,platform,app_version,notification_capability,usage_capability) VALUES ($1,$1,'android','qa','granted','granted')", &[&user]).await?;
+        let run =
+            |name: &'static str, args| run_tool_for_test(&pool, &config, &user, name, args, false);
+        let add_message = |role: &'static str, text: &'static str| {
+            let db = &client;
+            let who = &user;
+            async move {
+                db.execute(
+                    "INSERT INTO chat_messages (id,user_id,role,content) VALUES ($1,$2,$3,$4)",
+                    &[&Uuid::new_v4().to_string(), who, &role, &text],
+                )
+                .await
+            }
+        };
+        add_message("user", "I focused for 14 minutes").await?;
+        assert!(
+            run(
+                "start_session",
+                json!({"task_id":"Draft the opening","estimated_minutes":20})
+            )
+            .await
+            .0
+        );
+
+        // Compress time so that the tail is 30 minutes out. Competing workers
+        // must append one batch to the original series without resetting volume.
+        client
+            .execute(
+                "UPDATE alarms SET fire_at=fire_at-interval '290 minutes',
+              expires_at=expires_at-interval '290 minutes' WHERE device_id=$1",
+                &[&user],
+            )
+            .await?;
+        // Simulate a cancellation between candidate selection and the account
+        // lock. Acknowledged history must not resurrect a cancelled series.
+        let mut db = pool.get().await?;
+        let tx = db.transaction().await?;
+        tx.execute(
+            "UPDATE alarms SET status=CASE WHEN fire_at < now() THEN 'acknowledged'
+            ELSE 'cancelled' END WHERE device_id=$1",
+            &[&user],
+        )
+        .await?;
+        extend_work_window(&*tx, &user, Utc::now()).await?;
+        assert_eq!(
+            tx.query_one("SELECT count(*) FROM alarms WHERE device_id=$1", &[&user])
+                .await?
+                .get::<_, i64>(0),
+            61
+        );
+        tx.rollback().await?;
+        drop(db);
+
+        tokio::try_join!(refill_work_alarms(&pool), refill_work_alarms(&pool))?;
+        let jobs = client
+            .query(
+                "SELECT fire_at,expires_at,severity,series_id,generation FROM alarms
+             WHERE device_id=$1 AND kind='session_alarm' ORDER BY fire_at",
+                &[&user],
+            )
+            .await?;
+        assert_eq!(jobs.len(), 61 + 48);
+        for (n, job) in jobs.iter().enumerate() {
+            let at = job.get::<_, DateTime<Utc>>(0);
+            assert_eq!(
+                at,
+                jobs[0].get::<_, DateTime<Utc>>(0) + chrono::Duration::minutes(n as i64 * 5)
+            );
+            assert_eq!(
+                job.get::<_, DateTime<Utc>>(1),
+                at + chrono::Duration::minutes(5)
+            );
+            assert_eq!(job.get::<_, &str>(2), if n < 2 { "normal" } else { "loud" });
+            assert_eq!(job.get::<_, &str>(3), jobs[0].get::<_, &str>(3));
+            assert_eq!(job.get::<_, i64>(4), jobs[0].get::<_, i64>(4));
+        }
+        // After downtime the next five-minute boundary is the first new job.
+        client
+            .execute(
+                "UPDATE alarms SET fire_at=fire_at-interval '10 hours',
+              expires_at=expires_at-interval '10 hours' WHERE device_id=$1",
+                &[&user],
+            )
+            .await?;
+        refill_work_alarms(&pool).await?;
+        let summary = client
+            .query_one(
+                "SELECT count(*), count(*) FILTER (WHERE fire_at>now()),
+            min(fire_at) FILTER (WHERE fire_at>now()) <= now()+interval '5 minutes'
+            FROM alarms WHERE device_id=$1",
+                &[&user],
+            )
+            .await?;
+        assert_eq!(summary.get::<_, i64>(0), 61 + 48 + 48);
+        assert_eq!(summary.get::<_, i64>(1), 48);
+        assert!(summary.get::<_, bool>(2));
+
+        // A previous session's time and a coach suggestion do not count.
+        let report = EndSessionInput {
+            activity_quote: "wrote the first line".into(),
+            duration_quote: "14 minutes".into(),
+            actual_minutes: 14,
+            productive_level: 100,
+        };
+        add_message("assistant", "Did you focus for 14 minutes?").await?;
+        add_message("user", "I wrote the first line.").await?;
+        assert!(!has_session_report(&**client, &user, &report).await?);
+        let TurnClaim::Acquired {
+            turn_id,
+            lease_token,
+        } = claim_chat_turn(&pool, &user, "I focused for 14 minutes", None).await?
+        else {
+            unreachable!()
+        };
+        assert!(has_session_report(&**client, &user, &report).await?);
+        let mut pending = persisted_batch_messages(&[]);
+        let calls = pending[0].tool_calls.as_mut().unwrap();
+        calls.truncate(1);
+        calls[0].function.name = "end_session".into();
+        calls[0].function.arguments =
+            json!({"activity_quote":"wrote the first line","duration_quote":"14 minutes",
+             "actual_minutes":14,"productive_level":100})
+            .to_string();
+        client
+            .execute(
+                "INSERT INTO chat_messages (id,user_id,turn_id,role,is_visible,tool_calls)
+            VALUES ($1,$2,$1,'assistant',false,$3::text::jsonb)",
+                &[&turn_id, &user, &serde_json::to_string(calls)?],
+            )
+            .await?;
+        let mut worker = pool.get().await?;
+        recover_incomplete_tool_batch(
+            &mut worker,
+            &config,
+            &user,
+            "I focused for 14 minutes",
+            &turn_id,
+            &lease_token,
+            &mut pending,
+        )
+        .await?;
+        refill_work_alarms(&pool).await?;
+        let remaining = client.query_one("SELECT count(*) FILTER (WHERE kind='session_alarm' AND status='pending'),
+            count(*) FILTER (WHERE kind<>'session_alarm' AND status='pending') FROM alarms WHERE device_id=$1",&[&user]).await?;
+        assert_eq!(remaining.get::<_, i64>(0), 0);
+        assert_eq!(remaining.get::<_, i64>(1), 61);
         Ok(())
     }
 
@@ -4665,7 +5036,7 @@ mod tests {
     }
 
     #[test]
-    fn zero_minute_end_session_is_rejected_before_state_transition() {
+    fn zero_minutes_cannot_claim_productivity() {
         assert!(decode_tool_input(
             "end_session",
             r#"{"actual_minutes":0,"productive_level":100}"#

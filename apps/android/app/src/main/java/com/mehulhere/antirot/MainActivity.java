@@ -33,6 +33,7 @@ import java.util.List;
 import java.util.UUID;
 
 public class MainActivity extends android.app.Activity {
+    static final String ACTION_CHECK_IN = "com.mehulhere.antirot.CHECK_IN";
     private static final int PICK_ALARM_SOUND_REQUEST = 42;
     private static final int GOOGLE_SIGN_IN_REQUEST = 43;
     private static final long QUICK_ACTION_REFRESH_MS = 60_000L;
@@ -77,6 +78,12 @@ public class MainActivity extends android.app.Activity {
         NotificationHelper.ensureChannels(this);
         setContentView(buildView());
         requestNotificationPermissionIfNeeded();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (ACTION_CHECK_IN.equals(intent.getAction()) && coach.settingsOpen()) coach.toggleSettings();
     }
 
     @Override

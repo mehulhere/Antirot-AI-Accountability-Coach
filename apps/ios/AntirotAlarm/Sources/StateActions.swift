@@ -59,7 +59,7 @@ enum CoachStateActions {
                     id: "done",
                     title: "Done",
                     systemImage: "checkmark",
-                    message: "Done. I finished the current task. Ask me how much of it was actually productive before closing it."
+                    message: "I want to finish this work block. Ask me what I did and for how many minutes before logging it."
                 ),
                 secondary: [
                     CoachStateButton(
