@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio_postgres::{Client as PgClient, GenericClient};
+use tokio_postgres::{types::Type, Client as PgClient, GenericClient};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -36,6 +36,10 @@ impl UserDay {
                 .map_err(|_| format!("invalid IANA timezone {timezone}"))?,
             now,
         })
+    }
+
+    pub(crate) fn timezone(&self) -> Tz {
+        self.timezone
     }
 
     pub fn current_date(&self) -> NaiveDate {
@@ -99,6 +103,19 @@ impl EmbeddingResult {
             model: Some(model.to_string()),
         }
     }
+
+    fn similarity(&self, provider: Option<&str>, model: Option<&str>, text: Option<&str>) -> f64 {
+        if provider != self.provider.as_deref() || model != self.model.as_deref() {
+            return 0.0;
+        }
+        match (&self.values, text) {
+            (Some(query), Some(text)) => serde_json::from_str::<Vec<f32>>(text)
+                .map(|chunk| cosine_similarity(query, &chunk))
+                .unwrap_or(0.0),
+            _ => 0.0,
+        }
+    }
+
     fn lexical() -> Self {
         Self {
             values: None,
@@ -184,7 +201,8 @@ fn active_index_search_query() -> &'static str {
         chunk.content,
         chunk.embedding::TEXT AS embedding,
         chunk.embedding_provider,
-        chunk.embedding_model
+        chunk.embedding_model,
+        false AS canonical_fallback
      FROM memory_chunks chunk
      JOIN memory_index_states state
        ON state.user_id=chunk.user_id AND state.memory_key=chunk.memory_key
@@ -192,7 +210,14 @@ fn active_index_search_query() -> &'static str {
      JOIN user_memories canonical
        ON canonical.user_id=state.user_id AND canonical.memory_key=state.memory_key
       AND canonical.content_version=state.content_version
-     WHERE chunk.user_id = $1"
+     WHERE chunk.user_id = $1
+     UNION ALL
+     SELECT memory.memory_key, memory.content, NULL, NULL, NULL, true
+     FROM user_memories memory
+     WHERE memory.user_id=$1 AND NOT EXISTS (
+       SELECT 1 FROM memory_index_states state
+       WHERE state.user_id=memory.user_id AND state.memory_key=memory.memory_key
+         AND state.content_version=memory.content_version)"
 }
 
 fn canonical_snapshot_restore_query() -> &'static str {
@@ -211,9 +236,20 @@ fn restore_distillation_marker_query() -> &'static str {
 }
 
 fn distillation_commit_query() -> &'static str {
-    "WITH marker AS (
+    "WITH projected AS (
+       SELECT length($5::TEXT) AS summary_chars,
+              length(rtrim(COALESCE(MAX(content) FILTER (WHERE memory_key='durable'), $7)) || $8)
+                AS durable_chars,
+              COALESCE(SUM(length(content)) FILTER (WHERE memory_key NOT IN ('durable',$4)),0)
+                AS other_chars
+       FROM user_memories WHERE user_id=$1
+     ), capacity AS (
+       SELECT summary_chars <= $12::BIGINT AND durable_chars <= $12
+         AND other_chars + summary_chars + durable_chars <= $13::BIGINT AS fits
+       FROM projected
+     ), marker AS (
        INSERT INTO memory_distillations (user_id,distilled_date,trigger_source,summary_key)
-       VALUES ($1,$2,$3,$4) ON CONFLICT (user_id,distilled_date) DO NOTHING RETURNING 1),
+       SELECT $1,$2,$3,$4 FROM capacity WHERE fits ON CONFLICT (user_id,distilled_date) DO NOTHING RETURNING 1),
      summary_write AS (
        INSERT INTO user_memories (user_id,memory_key,content,content_version)
        SELECT $1,$4,$5,$6 FROM marker ON CONFLICT (user_id,memory_key) DO UPDATE SET
@@ -230,7 +266,7 @@ fn distillation_commit_query() -> &'static str {
      durable_job AS (
        INSERT INTO memory_index_jobs (id,user_id,memory_key,content_version)
        SELECT $11,$1,'durable',$9 FROM marker ON CONFLICT (user_id,memory_key,content_version) DO NOTHING)
-     SELECT COUNT(*)::BIGINT AS count FROM marker"
+     SELECT fits, (SELECT COUNT(*) FROM marker) AS count FROM capacity"
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -313,6 +349,56 @@ pub async fn save_memory_canonical<C>(
 where
     C: GenericClient + Sync,
 {
+    validate_memory_write(client, user_id, key, content).await?;
+    commit_validated_memory(client, user_id, key, content).await
+}
+
+async fn commit_validated_memory<C: GenericClient + Sync>(
+    client: &C,
+    user_id: &str,
+    key: &str,
+    content: &str,
+) -> AppResult<String> {
+    let new_version = Uuid::new_v4().to_string();
+    let job_prefix = format!("memory-index:{user_id}:{key}:");
+    let row = client
+        .query_one(
+            canonical_memory_commit_query(),
+            &[&user_id, &key, &content, &new_version, &job_prefix],
+        )
+        .await?;
+    Ok(row.get("content_version"))
+}
+
+fn work_date_suffix(key: &str) -> Option<&str> {
+    key.strip_prefix("work_log_")
+        .or_else(|| key.strip_prefix("work_summary_"))
+}
+
+fn has_dated_key_shape(suffix: &str) -> bool {
+    suffix.len() == 10
+        && suffix.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'_',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+fn validate_dated_memory_key(key: &str) -> AppResult<()> {
+    if let Some(suffix) = work_date_suffix(key) {
+        if !has_dated_key_shape(suffix) || NaiveDate::parse_from_str(suffix, "%Y_%m_%d").is_err() {
+            return Err(AppError::BadRequest("Invalid memory key".to_string()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn validate_memory_write<C: GenericClient + Sync>(
+    client: &C,
+    user_id: &str,
+    key: &str,
+    content: &str,
+) -> AppResult<()> {
+    validate_dated_memory_key(key)?;
     let content_chars = content.chars().count();
     if content_chars > MAX_MEMORY_DOCUMENT_CHARS {
         return Err(AppError::BadRequest(format!(
@@ -333,15 +419,7 @@ where
             "total memory must be at most {MAX_USER_MEMORY_CHARS} characters"
         )));
     }
-    let new_version = Uuid::new_v4().to_string();
-    let job_prefix = format!("memory-index:{user_id}:{key}:");
-    let row = client
-        .query_one(
-            canonical_memory_commit_query(),
-            &[&user_id, &key, &content, &new_version, &job_prefix],
-        )
-        .await?;
-    Ok(row.get("content_version"))
+    Ok(())
 }
 
 pub async fn process_memory_index_jobs(
@@ -351,7 +429,10 @@ pub async fn process_memory_index_jobs(
 ) -> AppResult<()> {
     let lease = Uuid::new_v4().to_string();
     let row = client
-        .query_opt(claim_user_memory_index_job_query(), &[&lease, &user_id])
+        .query_typed_opt(
+            claim_user_memory_index_job_query(),
+            &[(&lease, Type::TEXT), (&user_id, Type::TEXT)],
+        )
         .await?;
     process_claimed_memory_index_job(client, config, &lease, row)
         .await
@@ -362,7 +443,7 @@ pub async fn process_next_memory_index_job(pool: &Pool, config: &Config) -> AppR
     let client = pool.get().await?;
     let lease = Uuid::new_v4().to_string();
     let row = client
-        .query_opt(claim_memory_index_job_query(), &[&lease])
+        .query_typed_opt(claim_memory_index_job_query(), &[(&lease, Type::TEXT)])
         .await?;
     let claimed = row.is_some();
     let succeeded = process_claimed_memory_index_job(&client, config, &lease, row).await?;
@@ -390,24 +471,26 @@ async fn process_claimed_memory_index_job(
     let current = client.query_opt(
         "SELECT content FROM user_memories WHERE user_id=$1 AND memory_key=$2 AND content_version=$3",
         &[&user_id, &key, &version],
-    ).await?;
-    let result = if let Some(current) = current {
-        let content: String = current.get("content");
-        index_memory_key(
-            client,
-            config,
-            MemoryIndexBuild {
-                user_id: &user_id,
-                key: &key,
-                content: &content,
-                version: &version,
-                job_id: &job_id,
-                lease,
-            },
-        )
-        .await
-    } else {
-        Ok(())
+    ).await;
+    let result = match current {
+        Err(error) => Err(error.into()),
+        Ok(None) => Ok(()),
+        Ok(Some(current)) => {
+            let content: String = current.get("content");
+            index_memory_key(
+                client,
+                config,
+                MemoryIndexBuild {
+                    user_id: &user_id,
+                    key: &key,
+                    content: &content,
+                    version: &version,
+                    job_id: &job_id,
+                    lease,
+                },
+            )
+            .await
+        }
     };
     match result {
         Ok(()) => {
@@ -426,41 +509,51 @@ async fn process_claimed_memory_index_job(
                  WHERE id=$1 AND lease_token=$2",
                 &[&job_id, &lease, &MAX_MEMORY_INDEX_ATTEMPTS, &error_text],
             ).await?;
+            client
+                .execute(
+                    "DELETE FROM memory_chunks chunk
+                     WHERE user_id=$1 AND memory_key=$2 AND index_generation=$3
+                       AND NOT EXISTS (
+                         SELECT 1 FROM memory_index_states state
+                         WHERE state.user_id=chunk.user_id AND state.memory_key=chunk.memory_key
+                           AND state.active_index_generation=chunk.index_generation)",
+                    &[&user_id, &key, &lease],
+                )
+                .await?;
             Ok(false)
         }
     }
 }
 
 pub async fn create_memory_snapshot(
-    client: &PgClient,
+    client: &mut PgClient,
     user_id: &str,
     device_id: Option<&str>,
     title: &str,
     reason: &str,
 ) -> AppResult<MemorySnapshotOutcome> {
+    let transaction = client.transaction().await?;
+    crate::db::lock_account(&transaction, user_id).await?;
     let snapshot_id = Uuid::new_v4().to_string();
-    let memory_payload = collect_memory_payload(client, user_id).await?;
-    let runtime_state = runtime_state_payload(client, user_id).await?;
+    let (memory_payload, runtime_state) = collect_memory_payload(&transaction, user_id).await?;
     let memory_payload_text = serde_json::to_string(&memory_payload)?;
-    let runtime_state_text = match &runtime_state {
-        Some(value) => Some(serde_json::to_string(value)?),
-        None => None,
-    };
-
-    client
-        .execute(
-            "
-            INSERT INTO memory_snapshots (
-                id,
-                user_id,
-                device_id,
-                title,
-                reason,
-                memory_payload,
-                runtime_state
-            )
-            VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSONB, $7::TEXT::JSONB)
-            ",
+    let runtime_state_text = runtime_state.as_ref().map(Value::to_string);
+    // Sibling statements see the pre-insert rows. Keep nine of those plus this snapshot.
+    let row = transaction
+        .query_one(
+            "WITH inserted AS (
+               INSERT INTO memory_snapshots
+                 (id, user_id, device_id, title, reason, memory_payload, runtime_state, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6::TEXT::JSONB, $7::TEXT::JSONB, statement_timestamp())
+               RETURNING created_at
+             ), pruned AS (
+               DELETE FROM memory_snapshots WHERE id IN (
+                 SELECT id FROM memory_snapshots WHERE user_id=$2
+                 ORDER BY created_at DESC, id DESC OFFSET ($8::BIGINT - 1)
+               )
+             )
+             SELECT created_at, LEAST($8, 1 + (SELECT COUNT(*) FROM memory_snapshots
+               WHERE user_id=$2)) AS retained_count FROM inserted",
             &[
                 &snapshot_id,
                 &user_id,
@@ -469,16 +562,22 @@ pub async fn create_memory_snapshot(
                 &reason,
                 &memory_payload_text,
                 &runtime_state_text,
+                &MEMORY_SNAPSHOT_LIMIT,
             ],
         )
         .await?;
-
-    prune_memory_snapshots(client, user_id).await?;
-    let snapshot = memory_snapshot_summary(client, user_id, &snapshot_id).await?;
-    let retained_count = memory_snapshot_count(client, user_id).await?;
+    transaction.commit().await?;
     Ok(MemorySnapshotOutcome {
-        snapshot,
-        retained_count,
+        snapshot: MemorySnapshotSummary {
+            id: snapshot_id,
+            device_id: device_id.map(str::to_owned),
+            title: title.to_string(),
+            reason: reason.to_string(),
+            memory_keys: memory_payload.into_keys().collect(),
+            runtime_state,
+            created_at: row.get("created_at"),
+        },
+        retained_count: row.get("retained_count"),
     })
 }
 
@@ -545,11 +644,14 @@ pub async fn restore_memory_snapshot(
 
     let snapshot = memory_snapshot_summary_from_row(row)?;
     let payload = memory_payload_from_summary_source(&transaction, user_id, snapshot_id).await?;
+    // Restore replaces the entire account payload. Check both limits before deletion,
+    // but replay historical keys verbatim, including dates accepted by older versions.
+    validate_snapshot_size(&payload)?;
     transaction
         .execute(canonical_snapshot_restore_query(), &[&user_id])
         .await?;
     for (key, content) in &payload {
-        save_memory_canonical(&transaction, user_id, key, content).await?;
+        commit_validated_memory(&transaction, user_id, key, content).await?;
         if let Some(date) = restored_summary_date(key, content) {
             transaction
                 .execute(
@@ -567,6 +669,8 @@ pub async fn restore_memory_snapshot(
                 let source_tool = runtime_state
                     .get("sourceTool")
                     .and_then(Value::as_str)
+                    // An extension would inherit the unrelated current session's start.
+                    .filter(|source| *source != "extend_session")
                     .unwrap_or("memory_snapshot_restore");
                 let metadata = runtime_state
                     .get("metadata")
@@ -605,124 +709,56 @@ fn restored_summary_date(key: &str, content: &str) -> Option<NaiveDate> {
 }
 
 fn snapshot_memory_key(key: &str) -> bool {
+    if let Some(suffix) = work_date_suffix(key) {
+        return has_dated_key_shape(suffix);
+    }
     // Weekly ledgers are written by log_override and have no public memory route.
     allowed_memory_key(key) || key.starts_with("override_")
 }
 
 async fn collect_memory_payload(
-    client: &PgClient,
+    client: &tokio_postgres::Transaction<'_>,
     user_id: &str,
-) -> AppResult<BTreeMap<String, String>> {
-    let mut payload = BTreeMap::new();
-    for descriptor in memory_descriptors()
-        .iter()
-        .filter(|descriptor| descriptor.snapshot)
-    {
-        payload.insert(
-            descriptor.key.to_string(),
-            descriptor.default_content.to_string(),
-        );
-    }
-
-    let rows = client
-        .query(
-            "
-            SELECT memory_key, content
-            FROM user_memories
-            WHERE user_id = $1
-            ORDER BY memory_key ASC
-            ",
+) -> AppResult<(BTreeMap<String, String>, Option<Value>)> {
+    // Both parts must see the same committed account state.
+    let row = client
+        .query_one(
+            "SELECT
+               (SELECT COALESCE(json_object_agg(memory_key, content), '{}')::TEXT
+                FROM user_memories WHERE user_id=$1) AS documents,
+               (SELECT json_build_object('state', state, 'enteredAt', entered_at,
+                         'sourceTool', source_tool, 'metadata', metadata)::TEXT
+                FROM user_runtime_states WHERE user_id=$1) AS runtime",
             &[&user_id],
         )
         .await?;
-    for row in rows {
-        let key: String = row.get("memory_key");
-        if !snapshot_memory_key(&key) {
-            continue;
+    let mut payload: BTreeMap<String, String> = serde_json::from_str(row.get("documents"))?;
+    payload.retain(|key, _| snapshot_memory_key(key));
+    for descriptor in memory_descriptors().iter().filter(|entry| entry.snapshot) {
+        payload
+            .entry(descriptor.key.to_string())
+            .or_insert_with(|| descriptor.default_content.to_string());
+    }
+    validate_snapshot_size(&payload)?;
+    let runtime = row
+        .get::<_, Option<&str>>("runtime")
+        .map(serde_json::from_str)
+        .transpose()?;
+    Ok((payload, runtime))
+}
+
+fn validate_snapshot_size(payload: &BTreeMap<String, String>) -> AppResult<()> {
+    let mut total = 0;
+    for content in payload.values() {
+        let chars = content.chars().count();
+        total += chars;
+        if chars > MAX_MEMORY_DOCUMENT_CHARS || total > MAX_USER_MEMORY_CHARS {
+            return Err(AppError::BadRequest(
+                "Snapshot including default documents exceeds memory limits".to_string(),
+            ));
         }
-        payload.insert(key, row.get("content"));
     }
-
-    Ok(payload)
-}
-
-async fn runtime_state_payload(client: &PgClient, user_id: &str) -> AppResult<Option<Value>> {
-    let row = client
-        .query_opt(
-            "
-            SELECT state, entered_at, source_tool, metadata::TEXT AS metadata
-            FROM user_runtime_states
-            WHERE user_id = $1
-            ",
-            &[&user_id],
-        )
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let entered_at: DateTime<Utc> = row.get("entered_at");
-    let metadata_text: String = row.get("metadata");
-    let metadata = serde_json::from_str::<Value>(&metadata_text).unwrap_or_else(|_| json!({}));
-    Ok(Some(json!({
-        "state": row.get::<_, String>("state"),
-        "enteredAt": entered_at,
-        "sourceTool": row.get::<_, Option<String>>("source_tool"),
-        "metadata": metadata
-    })))
-}
-
-async fn prune_memory_snapshots(client: &PgClient, user_id: &str) -> AppResult<()> {
-    client
-        .execute(
-            "
-            DELETE FROM memory_snapshots
-            WHERE id IN (
-                SELECT id
-                FROM memory_snapshots
-                WHERE user_id = $1
-                ORDER BY created_at DESC
-                OFFSET 10
-            )
-            ",
-            &[&user_id],
-        )
-        .await?;
     Ok(())
-}
-
-async fn memory_snapshot_count(client: &PgClient, user_id: &str) -> AppResult<i64> {
-    let row = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS count FROM memory_snapshots WHERE user_id = $1",
-            &[&user_id],
-        )
-        .await?;
-    Ok(row.get("count"))
-}
-
-async fn memory_snapshot_summary(
-    client: &PgClient,
-    user_id: &str,
-    snapshot_id: &str,
-) -> AppResult<MemorySnapshotSummary> {
-    let row = client
-        .query_one(
-            "
-            SELECT
-                id,
-                device_id,
-                title,
-                reason,
-                memory_payload::TEXT AS memory_payload,
-                runtime_state::TEXT AS runtime_state,
-                created_at
-            FROM memory_snapshots
-            WHERE user_id = $1 AND id = $2
-            ",
-            &[&user_id, &snapshot_id],
-        )
-        .await?;
-    memory_snapshot_summary_from_row(row)
 }
 
 fn memory_snapshot_summary_from_row(row: tokio_postgres::Row) -> AppResult<MemorySnapshotSummary> {
@@ -926,30 +962,16 @@ where
     })
 }
 
-pub async fn distill_today(
-    client: &PgClient,
-    config: &Config,
-    user_id: &str,
-    trigger_source: &str,
-) -> AppResult<DistillationOutcome> {
-    let day = user_day_for(client, user_id, Utc::now()).await?;
-    distill_date(
-        client,
-        config,
-        user_id,
-        day.completed_date(),
-        trigger_source,
-    )
-    .await
-}
-
 pub async fn distill_idle_if_due(
     pool: &Pool,
-    config: &Config,
+    _config: &Config,
     user_id: &str,
 ) -> AppResult<Option<DistillationOutcome>> {
-    let client = pool.get().await?;
-    let row = client
+    let mut client = pool.get().await?;
+    let transaction = client.transaction().await?;
+    crate::db::lock_account(&*transaction, user_id).await?;
+    let now = Utc::now();
+    let row = transaction
         .query_opt(
             "
             SELECT
@@ -974,11 +996,20 @@ pub async fn distill_idle_if_due(
     let Some(usual_sleep_start) = usual_sleep_start else {
         return Ok(None);
     };
-    if !is_one_hour_after_usual_sleep(usual_sleep_start) {
+    if !is_one_hour_after_usual_sleep(usual_sleep_start, now) {
         return Ok(None);
     }
 
-    let outcome = distill_today(&client, config, user_id, "idle_after_usual_sleep").await?;
+    let day = user_day_for(&*transaction, user_id, now).await?;
+    let outcome = distill_date(
+        &transaction,
+        user_id,
+        day.completed_date(),
+        day.timezone,
+        "idle_after_usual_sleep",
+    )
+    .await?;
+    transaction.commit().await?;
     if outcome.distilled {
         info!(user_id, date = %outcome.date, "nightly memory distilled during idle window");
     }
@@ -1051,13 +1082,17 @@ pub async fn search_memory(
         }
         let content: String = row.get("content");
         let embedding_text: Option<String> = row.get("embedding");
-        let semantic_score = match (&query_embedding.values, embedding_text) {
-            (Some(query_vec), Some(text)) => serde_json::from_str::<Vec<f32>>(&text)
-                .ok()
-                .map(|chunk_vec| cosine_similarity(query_vec, &chunk_vec))
-                .unwrap_or(0.0),
-            _ => 0.0,
-        };
+        if row.get::<_, bool>("canonical_fallback") {
+            hits.extend(lexical_memory_hits(query, &memory_key, &content));
+            continue;
+        }
+        let embedding_provider: Option<String> = row.get("embedding_provider");
+        let embedding_model: Option<String> = row.get("embedding_model");
+        let semantic_score = query_embedding.similarity(
+            embedding_provider.as_deref(),
+            embedding_model.as_deref(),
+            embedding_text.as_deref(),
+        );
         let lexical_score = lexical_score(query, &content);
         let score = if semantic_score > 0.0 {
             semantic_score * 0.75 + lexical_score * 0.25
@@ -1071,37 +1106,9 @@ pub async fn search_memory(
             memory_key,
             score,
             content,
-            embedding_provider: row.get("embedding_provider"),
-            embedding_model: row.get("embedding_model"),
+            embedding_provider,
+            embedding_model,
         });
-    }
-
-    let canonical_rows = client
-        .query(
-            "SELECT memory_key, content FROM user_memories memory
-         WHERE user_id=$1 AND NOT EXISTS (
-           SELECT 1 FROM memory_index_states state
-           WHERE state.user_id=memory.user_id AND state.memory_key=memory.memory_key
-             AND state.content_version=memory.content_version)",
-            &[&user_id],
-        )
-        .await?;
-    for row in canonical_rows {
-        let memory_key: String = row.get("memory_key");
-        if !is_searchable_key(&memory_key) {
-            continue;
-        }
-        let content: String = row.get("content");
-        let score = lexical_score(query, &content);
-        if score > 0.0 {
-            hits.push(MemorySearchHit {
-                memory_key,
-                score,
-                content,
-                embedding_provider: None,
-                embedding_model: None,
-            });
-        }
     }
 
     hits.sort_by(|a, b| {
@@ -1113,11 +1120,12 @@ pub async fn search_memory(
     Ok(hits)
 }
 
-async fn distill_date(
-    client: &PgClient,
-    _config: &Config,
+// Callers lock the account before selecting the local day or reading source documents.
+pub(crate) async fn distill_date(
+    client: &tokio_postgres::Transaction<'_>,
     user_id: &str,
     date: NaiveDate,
+    timezone: Tz,
     trigger_source: &str,
 ) -> AppResult<DistillationOutcome> {
     let summary_key = format!("work_summary_{}", date.format("%Y_%m_%d"));
@@ -1161,14 +1169,16 @@ async fn distill_date(
                 .unwrap_or("# Routine\n")
                 .to_string()
         });
-    let summary = deterministic_daily_summary(date, trigger_source, &work_log, &sleep, &routine);
+    let sleep_event = latest_sleep_event(&sleep, date, timezone);
+    let summary =
+        deterministic_daily_summary(date, trigger_source, &work_log, sleep_event, &routine);
 
     let durable_append = format!(
         "\n## {}\n- Distilled from daily logs via {}.\n- Work signal: {}\n- Sleep/recovery signal: {}\n",
         date,
         trigger_source,
         compact_line(find_last_matching_line(&work_log, &["session_end", "session_start"]).unwrap_or("No work session logged.")),
-        compact_line(find_last_matching_line(&sleep, &["wake_log", "sleep_start"]).unwrap_or("No sleep update logged."))
+        compact_line(sleep_event.unwrap_or("No sleep update logged."))
     );
     let default_durable = default_memory_for_key("durable").unwrap_or("# Durable Memory\n");
     let summary_version = content_hash(&summary);
@@ -1190,9 +1200,16 @@ async fn distill_date(
                 &durable_version,
                 &summary_job,
                 &durable_job,
+                &(MAX_MEMORY_DOCUMENT_CHARS as i64),
+                &(MAX_USER_MEMORY_CHARS as i64),
             ],
         )
         .await?;
+    if !row.get::<_, bool>("fits") {
+        return Err(AppError::BadRequest(
+            "Daily summary or durable append would exceed memory limits".to_string(),
+        ));
+    }
     let committed: i64 = row.get("count");
     if committed == 0 {
         return Ok(DistillationOutcome {
@@ -1218,12 +1235,17 @@ async fn distill_date(
 }
 
 pub(crate) async fn distill_date_for_test(
-    client: &PgClient,
-    config: &Config,
+    client: &mut PgClient,
+    _config: &Config,
     user_id: &str,
     date: NaiveDate,
 ) -> AppResult<DistillationOutcome> {
-    distill_date(client, config, user_id, date, "test_probe").await
+    let transaction = client.transaction().await?;
+    crate::db::lock_account(&transaction, user_id).await?;
+    let day = user_day_for(&transaction, user_id, Utc::now()).await?;
+    let outcome = distill_date(&transaction, user_id, date, day.timezone, "test_probe").await?;
+    transaction.commit().await?;
+    Ok(outcome)
 }
 
 pub(crate) async fn run_memory_db_invariant_probe(
@@ -1307,6 +1329,33 @@ pub(crate) async fn run_memory_db_invariant_probe(
             &[&user_id, &key, &generation_v2],
         )
         .await?;
+    transaction
+        .execute(
+            insert_memory_chunk_generation_query(),
+            &[
+                &Uuid::new_v4().to_string(),
+                &user_id,
+                &key,
+                &generation_v1,
+                &1_i32,
+                &"partial build",
+                &"partial-hash",
+                &None::<String>,
+                &None::<String>,
+                &None::<String>,
+            ],
+        )
+        .await?;
+    let visible: Vec<String> = transaction
+        .query(active_index_search_query(), &[&user_id])
+        .await?
+        .iter()
+        .filter(|row| row.get::<_, &str>("memory_key") == key)
+        .map(|row| row.get("content"))
+        .collect();
+    if visible != ["unchanged chunk"] {
+        return Err(AppError::Conflict("partial index became visible".into()));
+    }
     let generations_before: i64 = transaction
         .query_one(
             "SELECT COUNT(DISTINCT index_generation)::BIGINT AS count FROM memory_chunks WHERE user_id=$1 AND memory_key=$2",
@@ -1335,7 +1384,34 @@ pub(crate) async fn run_memory_db_invariant_probe(
         )
         .await?
         .get("count");
+    // The enclosing probe transaction rolls these synthetic observations back.
+    transaction
+        .execute(
+            "UPDATE user_state_metrics SET sleep_start_sin_sum=0, sleep_start_cos_sum=0
+             WHERE user_id=$1",
+            &[&user_id],
+        )
+        .await?;
+    for minute in [1439_i32, 1] {
+        let angle = minute as f64 * std::f64::consts::TAU / 1440.0;
+        transaction
+            .execute(
+                update_sleep_start_mean_query(),
+                &[&user_id, &minute, &angle.sin(), &angle.cos()],
+            )
+            .await?;
+    }
+    let mean: i32 = transaction
+        .query_one(
+            "SELECT usual_sleep_start_minute_utc FROM user_state_metrics WHERE user_id=$1",
+            &[&user_id],
+        )
+        .await?
+        .get(0);
     transaction.rollback().await?;
+    if mean != 0 {
+        return Err(AppError::Conflict("midnight mean failed to wrap".into()));
+    }
 
     Ok(json!({
         "canonicalAfterRollback": canonical_after_rollback,
@@ -1402,6 +1478,10 @@ pub(crate) async fn run_memory_activation_race_probe(
         .await?
         .get("activated");
 
+    let writer_pid: i32 = canonical_client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .get(0);
     let update_user_id = user_id.to_string();
     let update_key = key.clone();
     let update = tokio::spawn(async move {
@@ -1413,8 +1493,20 @@ pub(crate) async fn run_memory_activation_race_probe(
         )
         .await
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let canonical_update_blocked = !update.is_finished();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let canonical_update_blocked = loop {
+        let blocked: bool = activation
+            .query_one(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                &[&writer_pid],
+            )
+            .await?
+            .get(0);
+        if blocked || update.is_finished() || tokio::time::Instant::now() >= deadline {
+            break blocked;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
     activation.commit().await?;
     let version_v2 = tokio::time::timeout(std::time::Duration::from_secs(5), update)
         .await
@@ -1470,21 +1562,25 @@ pub(crate) async fn run_memory_activation_race_probe(
     }))
 }
 
-async fn read_memory(client: &PgClient, user_id: &str, key: &str) -> AppResult<Option<String>> {
+pub(crate) async fn read_memory<C: GenericClient + Sync>(
+    client: &C,
+    user_id: &str,
+    key: &str,
+) -> AppResult<Option<String>> {
     Ok(client
         .query_opt(
             "SELECT content FROM user_memories WHERE user_id = $1 AND memory_key = $2",
             &[&user_id, &key],
         )
         .await?
-        .map(|row| row.get("content")))
+        .map(|row| crate::prompt::normalize_memory_content(key, row.get("content"))))
 }
 
 fn deterministic_daily_summary(
     date: NaiveDate,
     trigger_source: &str,
     work_log: &str,
-    sleep: &str,
+    sleep_event: Option<&str>,
     routine: &str,
 ) -> String {
     let event_count = |prefix: &str| {
@@ -1503,16 +1599,14 @@ fn deterministic_daily_summary(
     let latest_work =
         find_last_matching_line(work_log, &["session_end", "session_start", "break_start"])
             .unwrap_or("No work events logged.");
-    let latest_sleep = find_last_matching_line(sleep, &["wake_log", "sleep_start"])
-        .unwrap_or("No sleep events logged.");
+    let latest_sleep = sleep_event.unwrap_or("No sleep events logged.");
     let routine_signal = routine
         .lines()
-        .find(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("- ")
-                && !trimmed.contains("None yet")
-                && !trimmed.starts_with("- Last updated from:")
-        })
+        .skip_while(|line| line.trim() != "## Personalized Categories")
+        .skip(1)
+        .map(str::trim_start)
+        .take_while(|line| !line.starts_with('#'))
+        .find(|line| line.starts_with("- ") && !line.starts_with("- None yet."))
         .unwrap_or("No fixed routine signal found.");
 
     format!(
@@ -1527,7 +1621,24 @@ fn find_last_matching_line<'a>(content: &'a str, markers: &[&str]) -> Option<&'a
     content
         .lines()
         .rev()
-        .find(|line| markers.iter().any(|marker| line.contains(marker)))
+        .find(|line| event_matches(line, markers))
+}
+
+fn event_matches(line: &str, markers: &[&str]) -> bool {
+    let event = line.trim_start().trim_start_matches("- ");
+    event
+        .split_once(':')
+        .is_some_and(|(name, _)| markers.contains(&name))
+}
+
+fn latest_sleep_event(sleep: &str, date: NaiveDate, timezone: Tz) -> Option<&str> {
+    sleep.lines().rev().find(|line| {
+        event_matches(line, &["wake_log", "sleep_start"])
+            && line
+                .rsplit_once(" at ")
+                .and_then(|(_, time)| DateTime::parse_from_rfc3339(time.trim()).ok())
+                .is_some_and(|time| time.with_timezone(&timezone).date_naive() == date)
+    })
 }
 
 fn compact_line(line: &str) -> String {
@@ -1578,7 +1689,8 @@ async fn index_memory_key(
         job_id,
         lease,
     } = build;
-    let generation = Uuid::new_v4().to_string();
+    // Every claim has a fresh UUID, so a failed attempt can clean up just its own chunks.
+    let generation = lease;
     let allow_embeddings = user_allows_server_embeddings(client, user_id).await?;
     if is_searchable_key(key) && !content.trim().is_empty() {
         let chunks = chunk_memory(content);
@@ -1710,14 +1822,30 @@ async fn reserve_memory_embedding_call(
 }
 
 async fn embedding_with_fallback(config: &Config, text: &str) -> EmbeddingResult {
-    if let Some(key) = &config.memory_embeddings.gemini_api_key {
-        match gemini_embedding(key, &config.memory_embeddings.model, text).await {
+    let settings = &config.memory_embeddings;
+    choose_embedding(
+        settings,
+        settings
+            .gemini_api_key
+            .as_deref()
+            .map(|key| gemini_embedding(key, &settings.model, text)),
+        settings
+            .voyage_api_key
+            .as_deref()
+            .map(|key| voyage_embedding(key, &settings.fallback_model, text)),
+    )
+    .await
+}
+
+async fn choose_embedding(
+    settings: &crate::config::MemoryEmbeddingConfig,
+    primary: Option<impl std::future::Future<Output = Result<Vec<f32>, String>>>,
+    fallback: Option<impl std::future::Future<Output = Result<Vec<f32>, String>>>,
+) -> EmbeddingResult {
+    if let Some(primary) = primary {
+        match primary.await {
             Ok(values) => {
-                return EmbeddingResult::semantic(
-                    values,
-                    &config.memory_embeddings.provider,
-                    &config.memory_embeddings.model,
-                )
+                return EmbeddingResult::semantic(values, &settings.provider, &settings.model)
             }
             Err(err) => {
                 warn!(
@@ -1727,12 +1855,12 @@ async fn embedding_with_fallback(config: &Config, text: &str) -> EmbeddingResult
             }
         }
     }
-    if let Some(key) = &config.memory_embeddings.voyage_api_key {
-        return match voyage_embedding(key, &config.memory_embeddings.fallback_model, text).await {
+    if let Some(fallback) = fallback {
+        return match fallback.await {
             Ok(values) => EmbeddingResult::semantic(
                 values,
-                &config.memory_embeddings.fallback_provider,
-                &config.memory_embeddings.fallback_model,
+                &settings.fallback_provider,
+                &settings.fallback_model,
             ),
             Err(reason) => {
                 warn!(reason = %reason, "🔴 FALLBACK: semantic memory indexing stored keyword-only chunk - Reason: all embedding providers unavailable - Impact: memory search uses lexical scoring");
@@ -1763,15 +1891,21 @@ async fn gemini_embedding(api_key: &str, model: &str, text: &str) -> Result<Vec<
         return Err(format!("Gemini embedding HTTP {}", response.status()));
     }
     let body: Value = response.json().await.map_err(|err| err.to_string())?;
-    body["embedding"]["values"]
+    embedding_values(&body["embedding"]["values"])
+}
+
+fn embedding_values(value: &Value) -> Result<Vec<f32>, String> {
+    value
         .as_array()
-        .ok_or_else(|| "Gemini embedding response missing values".to_string())?
+        .filter(|values| !values.is_empty())
+        .ok_or_else(|| "missing or empty embedding".to_string())?
         .iter()
         .map(|value| {
             value
                 .as_f64()
                 .map(|v| v as f32)
-                .ok_or_else(|| "invalid Gemini embedding value".to_string())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "invalid embedding value".to_string())
         })
         .collect()
 }
@@ -1798,15 +1932,21 @@ async fn voyage_embedding(api_key: &str, model: &str, text: &str) -> Result<Vec<
         return Err(format!("Voyage embedding HTTP {}", response.status()));
     }
     let body: Value = response.json().await.map_err(|err| err.to_string())?;
-    body["data"][0]["embedding"]
-        .as_array()
-        .ok_or_else(|| "Voyage embedding response missing values".to_string())?
-        .iter()
-        .map(|value| {
-            value
-                .as_f64()
-                .map(|v| v as f32)
-                .ok_or_else(|| "invalid Voyage embedding value".to_string())
+    embedding_values(&body["data"][0]["embedding"])
+}
+
+fn lexical_memory_hits(query: &str, key: &str, document: &str) -> Vec<MemorySearchHit> {
+    chunk_memory(document)
+        .into_iter()
+        .filter_map(|content| {
+            let score = lexical_score(query, &content);
+            (score > 0.0).then(|| MemorySearchHit {
+                memory_key: key.to_string(),
+                score,
+                content,
+                embedding_provider: None,
+                embedding_model: None,
+            })
         })
         .collect()
 }
@@ -1859,8 +1999,7 @@ pub(crate) fn content_hash(content: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn is_one_hour_after_usual_sleep(usual_sleep_start: i32) -> bool {
-    let now = Utc::now();
+fn is_one_hour_after_usual_sleep(usual_sleep_start: i32, now: DateTime<Utc>) -> bool {
     let current_minute = (now.hour() * 60 + now.minute()) as i32;
     let target = (usual_sleep_start + 60).rem_euclid(24 * 60);
     let elapsed = (current_minute - target).rem_euclid(24 * 60);
@@ -1872,19 +2011,144 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dated_writes_require_real_dates_but_snapshots_keep_historical_keys() {
+        for prefix in ["work_log_", "work_summary_"] {
+            assert!(validate_dated_memory_key(&format!("{prefix}2024_02_29")).is_ok());
+            for date in ["2026_02_29", "2024_04_31", "2024_13_01", "2024_01_00"] {
+                let key = format!("{prefix}{date}");
+                assert!(validate_dated_memory_key(&key).is_err());
+                assert!(snapshot_memory_key(&key));
+                assert_eq!(restored_summary_date(&key, "historical note"), None);
+            }
+            for date in ["2024_2_29", "2024-02-29", "2024_02_29_", "界24_02_29"] {
+                let key = format!("{prefix}{date}");
+                assert!(validate_dated_memory_key(&key).is_err());
+                assert!(!snapshot_memory_key(&key));
+            }
+        }
+        assert!(validate_dated_memory_key("override_2026_01").is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL test database with the current schema"]
+    async fn coach_reads_match_public_routine_without_rewriting_history() -> anyhow::Result<()> {
+        let url = std::env::var("ANTIROT_MIGRATION_TEST_DATABASE_URL")?;
+        let pool = crate::db::create_pool(&url).await?;
+        let mut client = pool.get().await?;
+        let transaction = client.transaction().await?;
+        let user = Uuid::new_v4().to_string();
+        transaction
+            .execute(
+                "INSERT INTO users (id,email) VALUES ($1,$2)",
+                &[&user, &format!("{user}@test.invalid")],
+            )
+            .await?;
+        crate::db::lock_account(&*transaction, &user).await?;
+        let custom = "# Routine\n\n## Default Anchors\n- Reading\n";
+        for (stored, expected) in [
+            (
+                crate::prompt::LEGACY_DEFAULT_ROUTINE,
+                crate::prompt::DEFAULT_ROUTINE,
+            ),
+            (custom, custom),
+        ] {
+            save_memory_canonical(&*transaction, &user, "routine", stored).await?;
+            assert_eq!(
+                read_memory(&*transaction, &user, "routine")
+                    .await?
+                    .as_deref(),
+                Some(expected)
+            );
+            let raw = transaction
+                .query_one(
+                    "SELECT content FROM user_memories WHERE user_id=$1 AND memory_key='routine'",
+                    &[&user],
+                )
+                .await?;
+            assert_eq!(raw.get::<_, &str>("content"), stored);
+        }
+        transaction.rollback().await?;
+        Ok(())
+    }
+
+    #[test]
     fn chunks_memory_without_empty_chunks() {
         let chunks = chunk_memory(&"alpha\n".repeat(500));
-        assert!(!chunks.is_empty());
+        assert_eq!(chunks.join("\n"), "alpha\n".repeat(500).trim_end());
         assert!(chunks.iter().all(|chunk| !chunk.trim().is_empty()));
     }
 
     #[test]
     fn chunking_hard_splits_oversized_single_lines() {
-        let chunks = chunk_memory(&"x".repeat(MEMORY_CHUNK_CHARS * 3 + 17));
-        assert_eq!(chunks.len(), 4);
-        assert!(chunks
-            .iter()
-            .all(|chunk| chunk.chars().count() <= MEMORY_CHUNK_CHARS));
+        let input = "🌙".repeat(MEMORY_CHUNK_CHARS * 3 + 17);
+        let chunks = chunk_memory(&input);
+        let lengths: Vec<_> = chunks.iter().map(|chunk| chunk.chars().count()).collect();
+        assert_eq!(lengths, [1200, 1200, 1200, 17]);
+        assert_eq!(chunks.concat(), input);
+    }
+
+    #[test]
+    fn lexical_fallback_returns_only_matching_bounded_chunks() {
+        let content = "界".repeat(MEMORY_CHUNK_CHARS) + "needle";
+        let hits = lexical_memory_hits("needle", "behavior", &content);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "needle");
+    }
+
+    #[test]
+    fn semantic_scores_require_matching_provider_and_model() {
+        let query = EmbeddingResult::semantic(vec![1.0], "provider", "model");
+        let score = |p, m| query.similarity(Some(p), Some(m), Some("[1]"));
+        assert_eq!(score("provider", "model"), 1.0);
+        assert_eq!(score("provider", "other"), 0.0);
+        assert_eq!(score("other", "model"), 0.0);
+        assert!(embedding_values(&json!([1e100])).is_err());
+        assert!(embedding_values(&json!([null])).is_err());
+    }
+
+    #[test]
+    fn snapshot_limits_include_defaults_and_count_unicode_characters() {
+        let mut payload = BTreeMap::new();
+        for index in 0..10 {
+            payload.insert(index.to_string(), "界".repeat(MAX_MEMORY_DOCUMENT_CHARS));
+        }
+        assert!(validate_snapshot_size(&payload).is_ok());
+        payload.insert("tasks".into(), "# Planned Work".into());
+        assert!(validate_snapshot_size(&payload).is_err());
+        payload.clear();
+        payload.insert("tasks".into(), "x".repeat(MAX_MEMORY_DOCUMENT_CHARS + 1));
+        assert!(validate_snapshot_size(&payload).is_err());
+    }
+
+    #[test]
+    fn daily_signals_use_local_events_and_personalized_categories() {
+        let date = NaiveDate::from_ymd_opt(2026, 7, 2).unwrap();
+        let timezone = "Asia/Kolkata".parse().unwrap();
+        let event = "- sleep_start: estimated 8 hours at 2026-07-01T18:30:00Z";
+        let ledger = format!(
+            "{event}\n- note: wake_log at 2026-07-02T10:00:00Z\n- wake_log: sleep quality 4/5 at 2026-07-02T18:30:00Z"
+        );
+        let sleep = latest_sleep_event(&ledger, date, timezone);
+        assert_eq!(sleep, Some(event));
+        assert_eq!(
+            latest_sleep_event(&ledger, date.pred_opt().unwrap(), timezone),
+            None
+        );
+        let summary = |routine| {
+            deterministic_daily_summary(
+                date,
+                "test",
+                "- session_end: done\n- note: session_start tomorrow",
+                sleep,
+                routine,
+            )
+        };
+        let default = summary(crate::prompt::DEFAULT_ROUTINE);
+        assert!(default.contains("Routine anchor: No fixed routine signal found."));
+        assert!(default.contains("Latest work signal: - session_end: done"));
+        assert!(
+            summary("## Personalized Categories\n- Reading").contains("Routine anchor: - Reading")
+        );
     }
 
     #[test]
@@ -1898,7 +2162,14 @@ mod tests {
 
     #[test]
     fn idle_distillation_window_handles_day_wrap() {
-        let _ = is_one_hour_after_usual_sleep(23 * 60);
+        let midnight = "2026-06-19T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let inside = |minutes| {
+            is_one_hour_after_usual_sleep(23 * 60, midnight + chrono::Duration::minutes(minutes))
+        };
+        assert!(!inside(-1));
+        assert!(inside(0));
+        assert!(inside(719));
+        assert!(!inside(720));
     }
 
     #[test]
@@ -1953,9 +2224,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fallback_embedding_provenance_reports_actual_provider() {
-        let result = EmbeddingResult::semantic(vec![1.0], "voyage", "voyage-3-lite");
+    #[tokio::test]
+    async fn fallback_embedding_provenance_reports_actual_provider() {
+        let settings = crate::config::MemoryEmbeddingConfig {
+            provider: "gemini".into(),
+            model: "primary".into(),
+            fallback_provider: "voyage".into(),
+            fallback_model: "voyage-3-lite".into(),
+            gemini_api_key: None,
+            voyage_api_key: None,
+        };
+        let result = choose_embedding(
+            &settings,
+            Some(async { embedding_values(&json!([])) }),
+            Some(async { embedding_values(&json!([1.0])) }),
+        )
+        .await;
+        assert_eq!(result.values, Some(vec![1.0]));
         assert_eq!(result.provider.as_deref(), Some("voyage"));
         assert_eq!(result.model.as_deref(), Some("voyage-3-lite"));
     }
@@ -2009,7 +2294,7 @@ mod tests {
     fn background_drain_continues_after_a_failed_claimed_job() {
         assert!(continue_index_drain(true, false));
         assert!(continue_index_drain(true, true));
-        assert!(!continue_index_drain(false, true));
+        assert!(!continue_index_drain(false, false));
     }
 
     #[test]

@@ -16,6 +16,7 @@ enum AppChromeMetrics {
 struct MainTabView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var alarmCenter: AlarmCenter
+    @StateObject private var completionAction = TaskCompletionAction()
     @StateObject private var coach = CoachViewModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -36,6 +37,7 @@ struct MainTabView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environmentObject(navigation)
+        .environmentObject(completionAction)
         .environmentObject(coach)
         .onAppear {
             coach.reconcileAlarms = { [weak alarmCenter] in

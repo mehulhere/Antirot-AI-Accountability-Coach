@@ -28,9 +28,9 @@ final class CoachState {
             try {
                 JSONObject data = new JSONObject(state.optString("metadata"));
                 long end = IsoDates.parse(data.optString("ends_at"), 0);
-                int minutes = data.optInt("estimated_minutes");
+                long minutes = data.optLong("estimated_minutes");
                 String task = data.optString("task_id", "").trim();
-                return new CoachState(name, task, end, minutes > 0 && minutes <= 1440 ? minutes : 0);
+                return new CoachState(name, task, end, minutes > 0 && minutes <= Integer.MAX_VALUE ? (int) minutes : 0);
             } catch (JSONException ignored) {
                 // Keep the server's action available even without timing information.
             }

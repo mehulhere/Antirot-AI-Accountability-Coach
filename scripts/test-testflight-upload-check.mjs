@@ -135,10 +135,46 @@ assert.doesNotMatch(xcodeAssetExcerpt, /unrelated compiler caret/);
 assert.doesNotMatch(xcodeAssetExcerpt, /serialize-diagnostics/);
 assert.doesNotMatch(xcodeAssetExcerpt, /Deploy to TestFlight\tCompile app without signing/);
 
+const provisioning = JSON.parse(JSON.stringify(skippedUploadRun));
+provisioning.jobs[0].steps[0].name = "Download Provisioning Profiles";
+assert.match(evaluateTestFlightUpload(provisioning, "Process completed with exit code 1.").message, /Provisioning Profiles failed/u);
+const context = "x".repeat(1200) + "\n";
+const longDiagnostics = context.repeat(2) + "error: first\n" + context.repeat(8) + "error: last\n" + context.repeat(2);
+const clipped = excerptErrorLog(longDiagnostics);
+assert.ok(clipped.length <= 5000);
+assert.match(clipped, /error: first/u);
+assert.match(clipped, /error: last/u);
+for (const args of [["--timeout", "0"], ["--poll-interval", "1.2"], ["--repo", "--json"], ["--unknown"]]) {
+    assert.throws(() => parseArgs(args));
+}
+const failedRun = { ...successfulRun, conclusion: "failure" };
+assert.match(evaluateTestFlightUpload(failedRun).message, /Workflow run concluded with failure/u);
+const failedJob = { ...failedRun, jobs: [{ ...successfulRun.jobs[0], conclusion: "failure" }] };
+assert.match(evaluateTestFlightUpload(failedJob).message, /job concluded with failure/u);
+
 const skippedUploadResult = evaluateTestFlightUpload(skippedUploadRun, xcodeAssetFailureLog);
 assert.equal(skippedUploadResult.ok, false);
 assert.match(skippedUploadResult.message, /Build failed before Upload to TestFlight/);
 assert.match(skippedUploadResult.error, /Assets\.xcassets: error/);
+
+// Warning and note carets can bracket the actual compiler error.
+const swiftError = "Example.swift:12:9: error: missing argument for parameter 'width' in call";
+for (const footer of ["##[error]Process completed with exit code 65.", "** BUILD FAILED **"]) {
+    const log = [
+        "warning: unused value",
+        "^",
+        "note: see declaration above\n".repeat(6),
+        swiftError,
+        "    render()",
+        "    ^",
+        "note: candidate declared here\n".repeat(6),
+        "    ^",
+        footer
+    ].join("\n");
+    const result = evaluateTestFlightUpload(skippedUploadRun, log);
+    assert.equal(result.status, "error");
+    assert.ok(result.error.includes(swiftError), `Missing Swift diagnostic before ${footer}`);
+}
 
 assert.equal(evaluateTestFlightUpload(missingUploadStepRun).ok, false);
 assert.equal(evaluateTestFlightUpload(missingUploadStepRun).status, "error");

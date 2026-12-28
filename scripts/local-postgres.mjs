@@ -6,7 +6,7 @@ const repoRoot = new URL("../", import.meta.url);
 const postgresContainerName = "antirot-postgres";
 
 export function isLocalHost(hostname) {
-    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+    return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "[::1]";
 }
 
 function commandSucceeds(command, args) {
@@ -28,9 +28,15 @@ function canConnectTcp(host, targetPort) {
     });
 }
 
-async function waitForPostgres(host, targetPort) {
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-        if (await canConnectTcp(host, targetPort)) {
+async function waitForPostgres(host, targetPort, runtime) {
+    const deadline = Date.now() + 30_000;
+    const command = runtime ?? "pg_isready";
+    const args = runtime
+        ? ["exec", postgresContainerName, "pg_isready", "-h", "127.0.0.1", "-t", "1"]
+        : ["-h", host, "-p", String(targetPort), "-t", "1"];
+    while (Date.now() < deadline) {
+        if (await canConnectTcp(host, targetPort)
+            && spawnSync(command, args, { stdio: "ignore", timeout: 3000 }).status === 0) {
             return true;
         }
         await delay(1000);
@@ -68,9 +74,16 @@ export async function ensureLocalPostgres(databaseUrl, { skipVariable, verbose =
         return;
     }
 
-    const dbHost = parsed.hostname;
+    const dbHost = parsed.hostname === "[::1]" ? "::1" : parsed.hostname;
     const dbPort = Number(parsed.port || "5432");
     if (await canConnectTcp(dbHost, dbPort)) {
+        if (commandSucceeds("pg_isready", ["--version"])) {
+            if (!(await waitForPostgres(dbHost, dbPort))) {
+                throw new Error("Local PostgreSQL is listening but did not become ready within 30s.");
+            }
+        } else if (verbose) {
+            console.warn("pg_isready is unavailable. Only TCP connectivity was checked.");
+        }
         if (verbose) {
             console.log(`Local Postgres is already listening on ${dbHost}:${dbPort}.`);
         }
@@ -93,6 +106,15 @@ export async function ensureLocalPostgres(databaseUrl, { skipVariable, verbose =
     const dbPassword = decodeURIComponent(parsed.password || "antirot_backend");
 
     if (commandSucceeds(runtime, ["inspect", postgresContainerName])) {
+        const mapping = spawnSync(runtime, [
+            "inspect", "--format", '{{json (index .HostConfig.PortBindings "5432/tcp")}}', postgresContainerName
+        ], { encoding: "utf8", timeout: 3000 });
+        if (mapping.status === 0) {
+            const bindings = JSON.parse(mapping.stdout);
+            if (Array.isArray(bindings) && !bindings.some((entry) => Number(entry.HostPort) === dbPort)) {
+                throw new Error(`Existing ${postgresContainerName} does not publish PostgreSQL on port ${dbPort}.`);
+            }
+        }
         console.log(`Starting existing ${postgresContainerName} container with ${runtime}.`);
         runContainerCommand(runtime, ["start", postgresContainerName], "Postgres container start");
     } else {
@@ -111,14 +133,14 @@ export async function ensureLocalPostgres(databaseUrl, { skipVariable, verbose =
                 "-e",
                 `POSTGRES_DB=${dbName}`,
                 "-p",
-                `127.0.0.1:${dbPort}:5432`,
+                `${dbHost === "::1" ? "[::1]" : "127.0.0.1"}:${dbPort}:5432`,
                 "postgres:16-alpine"
             ],
             "Postgres container create"
         );
     }
 
-    if (!(await waitForPostgres(dbHost, dbPort))) {
+    if (!(await waitForPostgres(dbHost, dbPort, runtime))) {
         throw new Error(`Postgres did not start listening on ${dbHost}:${dbPort} within 30s.`);
     }
     if (verbose) {

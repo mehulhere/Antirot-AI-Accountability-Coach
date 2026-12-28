@@ -5,6 +5,10 @@ import FamilyControls
 #endif
 
 enum ScreenTimeCenter {
+    static func isAuthorized(_ label: String) -> Bool {
+        label == "Authorized" || label == "Screen Time authorized"
+    }
+
     static func authorizationLabel() -> String {
         #if canImport(FamilyControls)
         if #available(iOS 16.0, *) {

@@ -2,7 +2,7 @@ use std::env;
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use deadpool_postgres::Pool;
 use uuid::Uuid;
 
@@ -11,24 +11,26 @@ use crate::config::Config;
 use crate::db;
 
 pub async fn run_pair_command(config: Config, args: &[String]) -> Result<()> {
-    let workspace_id = option_value(args, "--workspace")
+    let workspace_id = option_value(args, "--workspace")?
         .or_else(|| env::var("ANTIROT_WORKSPACE_ID").ok())
         .unwrap_or_else(|| "default".to_string());
-    let timeout_secs = option_value(args, "--timeout")
-        .and_then(|value| value.parse::<u64>().ok())
+    let timeout_secs = option_value(args, "--timeout")?
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .context("--timeout requires a number of seconds")?
         .unwrap_or(60)
         .clamp(15, 300);
     let pool = db::create_pool(&config.database_url).await?;
     db::migrate(&pool).await?;
     let session = create_pairing_session(&pool, &workspace_id, timeout_secs).await?;
 
-    println!("Open Antirot on your phone.");
+    println!("Use a compatible device client that supports /v1/pairing/claim.");
     println!("Enter code: {}", session.code);
-    println!("Expires in {timeout_secs} seconds.");
+    println!("Expires at {}.", session.expires_at);
     println!();
     println!("Waiting for device...");
 
-    match wait_for_claim(&pool, &session.id, timeout_secs).await? {
+    match wait_for_claim(&pool, &session.id, session.expires_at).await? {
         Some(claim) => {
             println!(
                 "Paired: {} ({})",
@@ -47,6 +49,7 @@ pub async fn run_pair_command(config: Config, args: &[String]) -> Result<()> {
 struct PairingSession {
     id: String,
     code: String,
+    expires_at: DateTime<Utc>,
 }
 
 async fn create_pairing_session(
@@ -69,7 +72,11 @@ async fn create_pairing_session(
         )
         .await
         .context("failed to create pairing session")?;
-    Ok(PairingSession { id, code })
+    Ok(PairingSession {
+        id,
+        code,
+        expires_at,
+    })
 }
 
 struct PairingClaim {
@@ -80,10 +87,10 @@ struct PairingClaim {
 async fn wait_for_claim(
     pool: &Pool,
     session_id: &str,
-    timeout_secs: u64,
+    deadline: DateTime<Utc>,
 ) -> Result<Option<PairingClaim>> {
-    let deadline = Utc::now() + Duration::seconds(timeout_secs as i64);
-    while Utc::now() < deadline {
+    loop {
+        let final_poll = Utc::now() >= deadline;
         let client = pool.get().await?;
         if let Some(row) = client
             .query_opt(
@@ -105,17 +112,39 @@ async fn wait_for_claim(
                 }));
             }
         }
-        tokio::time::sleep(StdDuration::from_secs(1)).await;
+        drop(client);
+        if final_poll {
+            return Ok(None);
+        }
+        let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(remaining.min(StdDuration::from_secs(1))).await;
     }
-    Ok(None)
 }
 
-fn option_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2).find_map(|window| {
-        if window[0] == name && !window[1].trim().is_empty() {
-            Some(window[1].clone())
-        } else {
-            None
-        }
-    })
+fn option_value(args: &[String], name: &str) -> Result<Option<String>> {
+    let Some(index) = args.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .filter(|value| !value.trim().is_empty() && !value.trim_start().starts_with("--"))
+        .with_context(|| format!("{name} requires a value"))?;
+    Ok(Some(value.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_pair_options_do_not_consume_flags_or_use_defaults() {
+        let args = ["--workspace".into(), "--timeout".into(), "30".into()];
+        assert!(option_value(&args, "--workspace").is_err());
+        assert!(option_value(&args[..1], "--workspace").is_err());
+        assert_eq!(
+            option_value(&args, "--timeout").unwrap().as_deref(),
+            Some("30")
+        );
+        assert_eq!(option_value(&[], "--workspace").unwrap(), None);
+    }
 }

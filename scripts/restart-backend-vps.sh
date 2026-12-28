@@ -70,13 +70,24 @@ run_check() {
     return 1
 }
 
+verify_health() {
+    node -e '
+        const raw = require("node:fs").readFileSync(0, "utf8").trimEnd();
+        const boundary = raw.lastIndexOf("\n");
+        if (boundary < 0 || raw.slice(boundary + 1) !== "200") process.exit(1);
+        let body;
+        try { body = JSON.parse(raw.slice(0, boundary)); } catch { process.exit(1); }
+        if (body?.ok !== true || body.service !== "antirot-backend") process.exit(1);
+        console.log(JSON.stringify(body));
+    '
+}
+
 public_health() {
-    curl -fsS --max-time 12 "$PUBLIC_URL/v1/health" || return $?
-    printf '\n'
+    curl -fsS --max-time 12 -w '\n%{http_code}' "$PUBLIC_URL/v1/health" | verify_health
 }
 
 local_health() {
-    ssh_vps "curl -fsS --max-time 8 '$LOCAL_BACKEND_URL/v1/health' || exit \$?; printf '\n'"
+    ssh_vps "curl -fsS --max-time 8 -w '\n%{http_code}' '$LOCAL_BACKEND_URL/v1/health'" | verify_health
 }
 
 status_backend() {
@@ -89,15 +100,31 @@ logs_backend() {
 
 restart_backend() {
     ssh_vps "sudo -n /usr/bin/systemctl restart $SERVICE" || return $?
-    health_all
+    wait_for_health
+}
+
+wait_for_health() {
+    local deadline=$((SECONDS + 20))
+    until health_all; do
+        (( SECONDS < deadline )) || return 1
+        sleep 1
+    done
 }
 
 edge_check() {
-    ssh_vps "curl -k -fsS --max-time 8 --resolve '$LOCAL_EDGE_HOST:443:127.0.0.1' 'https://$LOCAL_EDGE_HOST/v1/health' || exit \$?; printf '\n'"
+    ssh_vps "curl -k -fsS --max-time 8 -w '\n%{http_code}' --resolve '$LOCAL_EDGE_HOST:443:127.0.0.1' 'https://$LOCAL_EDGE_HOST/v1/health'" | verify_health
 }
 
 listener_check() {
-    ssh_vps "ports=\$(ss -ltnp) || exit \$?; printf '%s\n' \"\$ports\" | grep -E '(:443|:80|:8787)\\b'"
+    local ports port failed=0
+    ports=$(ssh_vps "ss -ltnp") || return $?
+    for port in 443 80 8787; do
+        if ! awk -v port="$port" '$4 ~ (":" port "$") {print; found=1} END {exit !found}' <<<"$ports"; then
+            printf 'Missing listener on port %s\n' "$port" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
 }
 
 health_all() {
@@ -127,8 +154,7 @@ restart_nginx() {
 
 rebuild_backend() {
     ssh_vps "cd '$BACKEND_DIR' && git pull --ff-only origin main && /home/antirot/.cargo/bin/cargo build --manifest-path apps/backend/Cargo.toml --release && install -m 755 apps/backend/target/release/antirot-backend apps/backend/antirot-backend && sudo -n /usr/bin/systemctl restart '$SERVICE'"
-    run_check "VPS-local backend health" local_health
-    run_check "public backend health" public_health
+    wait_for_health
 }
 
 full_restart() {

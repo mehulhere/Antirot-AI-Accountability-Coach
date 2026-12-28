@@ -122,7 +122,7 @@ final class CoachPanel extends LinearLayout {
                 // Follow the last message without taking focus from the editor.
                 boolean stick = followLatest;
                 super.onLayout(changed, l, t, r, b);
-                if (stick || changed) scrollTo(0, getChildAt(0).getHeight());
+                if (stick) scrollTo(0, getChildAt(0).getHeight());
             }
         };
         conversation.setOnScrollChangeListener((v, x, y, oldX, oldY) -> followLatest = !v.canScrollVertically(1));

@@ -27,7 +27,7 @@ struct StopAntirotAlarmIntent: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         let defaults = UserDefaults.standard
-        let serverURL = defaults.string(forKey: "serverURL").flatMap(URL.init(string:))
+        let serverURL = URL(string: await SettingsStore.normalizedServerURL(defaults.string(forKey: "serverURL")))
         let apiToken = try SecureTokenStore().load()
         let deviceId = defaults.string(forKey: "deviceId") ?? "unknown-device"
         try await APIClient(baseURL: serverURL, apiToken: apiToken)
@@ -52,7 +52,7 @@ struct SnoozeAntirotAlarmIntent: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         let defaults = UserDefaults.standard
-        let serverURL = defaults.string(forKey: "serverURL").flatMap(URL.init(string:))
+        let serverURL = URL(string: await SettingsStore.normalizedServerURL(defaults.string(forKey: "serverURL")))
         let apiToken = try SecureTokenStore().load()
         let deviceId = defaults.string(forKey: "deviceId") ?? "unknown-device"
         try await APIClient(baseURL: serverURL, apiToken: apiToken)
@@ -133,12 +133,12 @@ enum AlarmKitCenter {
     private static func scheduleAuthorized(_ alarm: AlarmJob, soundName: String?) async throws -> Bool {
         let alert = AlarmPresentation.Alert(
             title: LocalizedStringResource(stringLiteral: alarm.title),
-            secondaryButton: AlarmButton(
+            secondaryButton: alarm.isLocalTest ? nil : AlarmButton(
                 text: "Snooze",
                 textColor: .white,
                 systemImageName: "clock.arrow.circlepath"
             ),
-            secondaryButtonBehavior: .custom
+            secondaryButtonBehavior: alarm.isLocalTest ? nil : .custom
         )
         let presentation = AlarmPresentation(alert: alert, countdown: nil, paused: nil)
         let attributes = AlarmAttributes<AntirotAlarmMetadata>(
@@ -151,8 +151,8 @@ enum AlarmKitCenter {
         let configuration = AlarmManager.AlarmConfiguration.alarm(
             schedule: .fixed(alarm.fireAt),
             attributes: attributes,
-            stopIntent: StopAntirotAlarmIntent(alarmID: alarm.id),
-            secondaryIntent: SnoozeAntirotAlarmIntent(alarmID: alarm.id),
+            stopIntent: alarm.isLocalTest ? nil : StopAntirotAlarmIntent(alarmID: alarm.id),
+            secondaryIntent: alarm.isLocalTest ? nil : SnoozeAntirotAlarmIntent(alarmID: alarm.id),
             sound: sound
         )
         _ = try await AlarmManager.shared.schedule(id: id, configuration: configuration)

@@ -21,21 +21,21 @@ assert.match(registerDevice, /RETURNING device_id/u);
 assert.match(registerDevice, /api_token_hash IS NULL/u);
 assert.match(
     registerDevice,
-    /require_device_auth_for\([\s\S]*?&request\.device_id,?\s*\)/u,
+    /require_device_auth_for\([^();]*&request\.device_id,?\s*\)/u,
     "device registration must authorize the requested device ID"
 );
 
 const pendingAlarms = functionBody("pending_alarms");
 assert.match(
     pendingAlarms,
-    /require_device_auth_for\([\s\S]*?&query\.device_id,?\s*\)/u,
+    /require_device_auth_for\([^();]*&query\.device_id,?\s*\)/u,
     "pending alarm reads must authorize the requested device ID"
 );
 
 const recordAlarmAction = functionBody("record_alarm_action");
 assert.match(
     recordAlarmAction,
-    /require_device_auth_for\([\s\S]*?&request\.device_id,?\s*\)/u,
+    /require_device_auth_for\([^();]*&request\.device_id,?\s*\)/u,
     "alarm actions must authorize the device ID in the request"
 );
 
@@ -84,13 +84,20 @@ assert.doesNotMatch(
 assert.match(updateSubscription, /target_user_id/u);
 assert.match(updateSubscription, /RETURNING subscription_tier/u);
 
+function authFunction(name) {
+    const start = authSource.indexOf("fn " + name + "(");
+    const end = authSource.indexOf("\n}", start);
+    assert.ok(start >= 0 && end > start, "Missing " + name);
+    return authSource.slice(start, end);
+}
+
 assert.doesNotMatch(
-    authSource,
+    authFunction("require_device_auth_for"),
     /require_device_auth_for[\s\S]*?constant_time_eq\(token, &config\.device_token\)/u,
     "legacy bootstrap token must never bypass exact-device authorization"
 );
 assert.match(
-    authSource,
+    authFunction("is_legacy_device_bootstrap"),
     /config\.allow_legacy_device_bootstrap[\s\S]*?config\.device_token/u,
     "legacy device bootstrap must be explicitly enabled"
 );

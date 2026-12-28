@@ -36,6 +36,7 @@ pub async fn send_alarm_wake(config: &Config, push_token: &str, alarm_id: &str) 
     });
 
     let client = reqwest::Client::builder()
+        .http2_prior_knowledge()
         .timeout(Duration::from_secs(15))
         .build()
         .context("failed to build bounded APNs client")?;

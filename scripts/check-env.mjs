@@ -2,9 +2,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import process from "node:process";
 
-const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const defaultExamplePath = path.join(repoRoot, "env.example.txt");
 const defaultEnvPath = path.join(repoRoot, ".env");
 
@@ -82,6 +83,9 @@ function readEnvFile(filePath) {
 }
 
 function stripQuotes(value) {
+    const quoted = value.match(/^(?:"([^"]*)"|'([^']*)')\s*#/u);
+    if (quoted) return quoted[1] ?? quoted[2];
+    if (!/^["']/u.test(value)) return value.replace(/(?:^|\s+)#.*$/u, "").trim();
     if (
         (value.startsWith("\"") && value.endsWith("\"")) ||
         (value.startsWith("'") && value.endsWith("'"))
@@ -95,6 +99,7 @@ function isPlaceholder(value) {
     const normalized = value.trim();
     return (
         normalized === "" ||
+        normalized === "your-google-ios-client-id.apps.googleusercontent.com" ||
         normalized.includes("CHANGE_") ||
         normalized.includes("YOUR_") ||
         normalized.includes("PASTE_") ||
@@ -132,8 +137,21 @@ const optionalPlaceholders = [];
 const optionalEmpty = [];
 const unknown = [];
 const duplicates = [];
+const invalidNumbers = [];
+for (const [key, min, max] of [
+    ["ANTIROT_CHAT_CONCURRENCY_LIMIT", 1, 64],
+    ["ANTIROT_SPEECH_CONCURRENCY_LIMIT", 1, 32],
+    ["ANTIROT_SPEECH_DAILY_STT_BYTES", 1, 10_000_000_000],
+    ["ANTIROT_SPEECH_DAILY_TTS_CHARS", 1, 10_000_000],
+    ["ANTIROT_MEMORY_DAILY_EMBEDDING_CALLS", 0, 100_000]
+]) {
+    const entry = target.entries.get(key);
+    if (entry && (!/^[+-]?\d+$/u.test(entry.value) || Number(entry.value) < min || Number(entry.value) > max)) {
+        invalidNumbers.push(key + " at line " + entry.line);
+    }
+}
 
-for (const key of exampleKeys) {
+for (const key of new Set([...exampleKeys, ...requiredBackendKeys])) {
     const targetEntry = target.entries.get(key);
     if (!targetEntry) {
         if (requiredBackendKeys.has(key)) {
@@ -182,7 +200,8 @@ printGroup("Optional/useful keys still using placeholders", optionalPlaceholders
 printGroup("Unknown keys not present in env.example.txt", unknown);
 printGroup("Duplicate keys", duplicates);
 
-const failures = missing.length + emptyRequired.length + placeholders.length + duplicates.length;
+printGroup("Invalid backend numeric limits", invalidNumbers);
+const failures = invalidNumbers.length + missing.length + emptyRequired.length + placeholders.length + duplicates.length;
 if (failures > 0) {
     console.log(`\nResult: FAIL (${failures} blocking issue${failures === 1 ? "" : "s"})`);
     process.exit(1);

@@ -55,14 +55,17 @@ async function main() {
         assert.match(onboardingMemory.content, /Timezone: Pacific\/Kiritimati/u);
         pass("MEM-DB-01 typed onboarding persists name and IANA timezone canonically");
 
+        const requestedAt = new Date();
         const localDayState = await api(backend.baseUrl, "/v1/state", { headers: authHeaders(fixture.deviceToken) });
         const kiritimatiDay = new Intl.DateTimeFormat("en-CA", {
             timeZone: "Pacific/Kiritimati",
             year: "numeric",
             month: "2-digit",
             day: "2-digit"
-        }).format(new Date());
-        assert.equal(localDayState.todayWorkLogKey, `work_log_${kiritimatiDay.replaceAll("-", "_")}`);
+        });
+        const possibleKeys = [requestedAt, new Date()].map((date) =>
+            "work_log_" + kiritimatiDay.format(date).replaceAll("-", "_"));
+        assert.ok(possibleKeys.includes(localDayState.todayWorkLogKey));
         pass("Runtime state returns the work-log key for the account's time zone");
 
         await putMemory(
@@ -128,8 +131,7 @@ async function main() {
         await seedWake(await resetFixture(backend.baseUrl, "earlier-wake", { runtimeState: "idle" }));
         const wakeWorkerFixture = await resetFixture(backend.baseUrl, "autonomous-wake", { runtimeState: "idle" });
         const seededWakeState = await seedWake(wakeWorkerFixture);
-        assert.equal(seededWakeState.alarmWakePendingCount, 1);
-        assert.equal(seededWakeState.alarmWakeInProgressCount, 1);
+        assert.equal(seededWakeState.alarmWakeOutboxCount, 2);
         let autonomousWakeState = seededWakeState;
         const autonomousWakeDeadline = Date.now() + 15_000;
         while (autonomousWakeState.alarmWakeAttemptCount < 2 && Date.now() < autonomousWakeDeadline) {
@@ -178,11 +180,14 @@ async function main() {
             body: JSON.stringify({ title: "Marker restore probe", reason: "test" })
         });
         const missingDate = "2026-07-12";
-        await api(backend.baseUrl, "/v1/test/memory/distill", {
+        const missingDay = await api(backend.baseUrl, "/v1/test/memory/distill", {
             method: "POST",
             headers: authHeaders(),
             body: JSON.stringify({ userId: distillFixture.userId, date: missingDate })
         });
+        assert.equal(missingDay.distilled, true);
+        const beforeRestore = await snapshot(backend.baseUrl, distillFixture.userId, distillFixture.deviceId);
+        assert.ok(beforeRestore.distilledDates.includes(missingDate));
         await api(
             backend.baseUrl,
             `/v1/memory/snapshots/${encodeURIComponent(markerSnapshot.snapshot.id)}/restore`,
@@ -239,10 +244,13 @@ async function main() {
             "behavior",
             "# Behavior Memory\n\nPost-snapshot version.\n"
         );
-        await runTool(backend.baseUrl, restoreFixture.userId, "end_session", {
+        const ended = await runTool(backend.baseUrl, restoreFixture.userId, "end_session", {
             actual_minutes: 25,
             productive_level: 80
         });
+        assert.equal(ended.ok, true, ended.result);
+        assertState(ended.snapshot, "idle");
+        assertAlarmFamily(ended.snapshot, "idle_alarm");
         const restored = await api(
             backend.baseUrl,
             `/v1/memory/snapshots/${encodeURIComponent(createdSnapshot.snapshot.id)}/restore`,
@@ -265,6 +273,11 @@ async function main() {
         pass("MEM-DB-08 snapshot restore atomically restores canonical memory and runtime alarms");
 
         const alarmFixture = await resetFixture(backend.baseUrl, "alarm-reconciliation", { runtimeState: "idle" });
+        const workLog = async (account) => {
+            const { todayWorkLogKey } = await api(backend.baseUrl, "/v1/state", { headers: authHeaders(account.deviceToken) });
+            return (await getMemory(backend.baseUrl, account.deviceToken, todayWorkLogKey)).content;
+        };
+        const initialLedger = await workLog(alarmFixture);
         let alarmResult = await runToolWithFailure(
             backend.baseUrl,
             alarmFixture.userId,
@@ -272,6 +285,8 @@ async function main() {
             { task_id: "rollback probe", estimated_minutes: 25 }
         );
         assert.equal(alarmResult.ok, false);
+        assert.equal(alarmResult.result, "simulated failure after canonical tool body");
+        assert.equal(await workLog(alarmFixture), initialLedger);
         assertState(alarmResult.snapshot, "idle");
         assertNoAlarms(alarmResult.snapshot);
         pass("ALARM-DB-01 runtime transition rolls back state, ledger, and alarms");
@@ -533,12 +548,20 @@ async function main() {
         assertAlarmFamily(result.snapshot, "session_alarm");
         pass("UF-02 start_session enters working");
 
+        const originalEnd = Date.parse(JSON.parse(result.snapshot.runtimeState.metadata).ends_at);
         result = await runTool(backend.baseUrl, fixture.userId, "extend_session", {
             extension_minutes: 10
         });
         assert.equal(result.ok, true, result.result);
         assertState(result.snapshot, "working");
         assertAlarmFamily(result.snapshot, "session_alarm");
+        const extended = JSON.parse(result.snapshot.runtimeState.metadata);
+        assert.equal(extended.estimated_minutes, 35);
+        assert.equal(Date.parse(extended.ends_at) - originalEnd, 10 * 60_000);
+        const replacements = await api(backend.baseUrl,
+            `/v1/alarms/pending?deviceId=${encodeURIComponent(fixture.deviceId)}&preview=true&limit=200`,
+            { headers: authHeaders(fixture.deviceToken) });
+        assert.equal(Date.parse(replacements[0].fireAt), Date.parse(extended.ends_at));
         pass("UF-03 extend_session replaces work alarms");
 
         const duplicateStart = await startWork();
@@ -592,12 +615,13 @@ async function main() {
         pass("UF-05 start_break enters break");
 
         result = await runTool(backend.baseUrl, fixture.userId, "start_sleep", {
-            estimated_hours: 8
+            estimated_hours: 7
         });
         assert.equal(result.ok, true, result.result);
         assertState(result.snapshot, "sleeping");
         assertAlarmFamily(result.snapshot, "wake_alarm");
         assert.match(result.snapshot.runtimeState.metadata, /sleep_metrics/u);
+        const beforeWake = result.snapshot.sleepSampleCount;
         pass("UF-06 start_sleep enters sleeping");
 
         result = await runTool(backend.baseUrl, fixture.userId, "log_wake", {
@@ -607,6 +631,7 @@ async function main() {
         assertState(result.snapshot, "idle");
         assertAlarmFamily(result.snapshot, "idle_alarm");
         const completedSleepSamples = result.snapshot.sleepSampleCount;
+        assert.equal(completedSleepSamples, beforeWake + 1);
         result = await runTool(backend.baseUrl, fixture.userId, "log_wake", {
             sleep_quality: 4
         });
@@ -631,16 +656,30 @@ async function main() {
 
         result = await runTool(backend.baseUrl, fixture.userId, "wake_up_alarm", {});
         assert.equal(result.ok, true, result.result);
+        assert.equal(JSON.parse(result.snapshot.runtimeState.metadata).source, "default 8-hour fallback");
         assert.equal(JSON.parse(result.snapshot.runtimeState.metadata).wake_in_minutes, 480, "completed sleep must not supply a new wake target");
         result = await runTool(backend.baseUrl, fixture.userId, "wake_up_alarm", { wake_time: "2000-01-01T00:00:00Z" });
         assert.equal(result.ok, false);
         assert.match(result.result, /must be in the future/u);
-        await putMemory(backend.baseUrl, fixture.deviceToken, "sleep", "# Sleep\n- sleep_start: hours before estimated 8\n");
+        await putMemory(backend.baseUrl, fixture.deviceToken, "sleep", "# Sleep\n- sleep_start: hours before estimated 6\n");
         result = await runTool(backend.baseUrl, fixture.userId, "wake_up_alarm", {});
         assert.equal(result.ok, true, result.result);
+        assert.equal(JSON.parse(result.snapshot.runtimeState.metadata).source, "default 8-hour fallback");
         assert.equal(JSON.parse(result.snapshot.runtimeState.metadata).wake_in_minutes, 480);
         assertState(result.snapshot, "sleeping");
         assertAlarmFamily(result.snapshot, "wake_alarm");
+        const sleeping = result.snapshot;
+        const sleepingLedger = await workLog(fixture);
+        const wakeIds = async () => (await api(backend.baseUrl,
+            `/v1/alarms/pending?deviceId=${encodeURIComponent(fixture.deviceId)}&preview=true&limit=200`,
+            { headers: syncHeaders })).map((alarm) => alarm.id).sort();
+        const expectedWakeIds = await wakeIds();
+        assert.equal(expectedWakeIds.length, 61);
+        const assertUnchanged = async (current) => {
+            assert.deepEqual(current.runtimeState, sleeping.runtimeState);
+            assert.deepEqual(await wakeIds(), expectedWakeIds);
+            assert.equal(await workLog(fixture), sleepingLedger);
+        };
         pass("UF-10 wake_up_alarm enters sleeping");
 
         result = await runTool(backend.baseUrl, fixture.userId, "end_session", {
@@ -651,14 +690,16 @@ async function main() {
         assert.match(result.result, /actual_minutes must be between 1 and 1440/u);
         assertState(result.snapshot, "sleeping");
         assertAlarmFamily(result.snapshot, "wake_alarm");
-        pass("UF-11 invalid end_session has zero side effects");
+        await assertUnchanged(result.snapshot);
+        pass("UF-10a invalid end_session has zero side effects");
 
         result = await runTool(backend.baseUrl, fixture.userId, "start_break", {});
         assert.equal(result.ok, false, "missing duration must be rejected");
         assert.match(result.result, /invalid arguments for start_break/u);
         assertState(result.snapshot, "sleeping");
         assertAlarmFamily(result.snapshot, "wake_alarm");
-        pass("UF-12 malformed tool arguments have zero side effects");
+        await assertUnchanged(result.snapshot);
+        pass("UF-10b malformed tool arguments have zero side effects");
 
         const pending = await api(
             backend.baseUrl,

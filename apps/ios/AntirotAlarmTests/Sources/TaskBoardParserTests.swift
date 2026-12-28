@@ -14,7 +14,7 @@ final class TaskBoardParserTests: XCTestCase {
 
     func testFocusMinutesOnlyUseRecordedDurations() {
         let items = [
-            TaskBoardItem(id: "one", title: "One", detail: "Estimated 25 minutes", status: .live),
+            TaskBoardItem(id: "one", title: "One", detail: "Estimated 37 minutes", status: .live),
             TaskBoardItem(id: "two", title: "Two", detail: "25 actual mins", status: .done)
         ]
 

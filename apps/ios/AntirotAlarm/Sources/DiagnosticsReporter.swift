@@ -30,7 +30,7 @@ struct DiagnosticsReporter {
         for message in messages {
             switch message.role {
             case .user:
-                pendingUser = message.text
+                if !message.text.isEmpty { pendingUser = message.text }
             case .coach:
                 if let user = pendingUser {
                     exchanges.append((user: user, coach: message.text))
@@ -59,10 +59,11 @@ struct DiagnosticsReporter {
     static func summarizeMemoryDiff(previous: String, content: String) -> String {
         let previousLines = previous.split(separator: "\n", omittingEmptySubsequences: false)
         let contentLines = content.split(separator: "\n", omittingEmptySubsequences: false)
-        let previousSet = Set(previousLines.map(String.init))
-        let contentSet = Set(contentLines.map(String.init))
-        let added = contentSet.subtracting(previousSet).count
-        let removed = previousSet.subtracting(contentSet).count
+        var counts: [Substring: Int] = [:]
+        for line in previousLines { counts[line, default: 0] -= 1 }
+        for line in contentLines { counts[line, default: 0] += 1 }
+        let added = counts.values.reduce(0) { $0 + max(0, $1) }
+        let removed = counts.values.reduce(0) { $0 + max(0, -$1) }
         return "+\(added) / -\(removed) lines, \(content.count) chars"
     }
 
@@ -75,8 +76,11 @@ struct DiagnosticsReporter {
         deviceId: String,
         now: Date = Date()
     ) -> String {
-        let exchanges = lastExchanges(from: messages)
-        let windowStart = events.map(\.at).min() ?? now
+        let events = reportEvents(from: events, now: now)
+        let windowStart = events.map(\.at).min() ?? now.addingTimeInterval(-30 * 60)
+        let exchanges = lastExchanges(from: messages.filter {
+            $0.createdAt >= windowStart && $0.createdAt <= now
+        })
         let changedMemory = changedMemoryRows(memorySnapshots)
 
         let exchangeLines = exchanges.enumerated().map { index, exchange in
@@ -114,10 +118,10 @@ struct DiagnosticsReporter {
             "Status: \(statusText)",
             "",
             "## Last 3 Exchanges",
-            exchangeLines.isEmpty ? "No complete user/coach exchanges in this app session." : exchangeLines,
+            exchangeLines.isEmpty ? "No complete user/coach exchanges in this report window." : exchangeLines,
             "",
             "## Recent App Events",
-            eventLines.isEmpty ? "No recorded app events in this app session." : eventLines,
+            eventLines.isEmpty ? "No recorded app events in this report window." : eventLines,
             "",
             "## Changed Markdown Files",
             memoryLines.isEmpty ? "No observed markdown file changes since the previous diagnostics snapshot." : memoryLines
@@ -126,7 +130,7 @@ struct DiagnosticsReporter {
 
     static func reportEvents(from events: [ReportEventPayload], now: Date = Date()) -> [ReportEventPayload] {
         let cutoff = now.addingTimeInterval(-30 * 60)
-        return events.filter { $0.at >= cutoff }
+        return events.filter { $0.at >= cutoff && $0.at <= now }
     }
 
     private static func normalize(_ value: String) -> String {

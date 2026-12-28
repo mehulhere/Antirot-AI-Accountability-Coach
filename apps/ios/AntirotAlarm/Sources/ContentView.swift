@@ -14,6 +14,9 @@ struct ContentView: View {
                 LoginView()
             }
         }
+        .onChange(of: settings.deviceId) { oldDeviceId, _ in
+            alarmCenter.retireDevice(oldDeviceId)
+        }
         .preferredColorScheme(.dark)
         .tint(.arAccent)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: settings.registered)

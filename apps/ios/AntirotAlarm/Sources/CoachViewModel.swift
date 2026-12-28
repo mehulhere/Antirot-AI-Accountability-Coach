@@ -2,13 +2,8 @@ import AVFoundation
 import Foundation
 
 @MainActor
-final class CoachViewModel: ObservableObject {
-    @Published var messages: [CoachMessage] = [
-        CoachMessage(
-            role: .coach,
-            text: "I’m Antirot. I’ve coached plenty of people like you: smart, intense, full of plans, and somehow still one bad hour away from drifting off the thing they claim matters.\n\nSo let’s see what you’ve got. I need to build your profile. Give me a gist of your long-term and short-term goals. You can update this later as well. Because obviously, ambition is not a gift everyone has.\n\nTell me what your day looks like and what you’re planning to get done today."
-        )
-    ]
+final class CoachViewModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published var messages: [CoachMessage] = []
     @Published var draft = ""
     @Published var isSending = false
     @Published var isSpeaking = false
@@ -22,11 +17,12 @@ final class CoachViewModel: ObservableObject {
 
     let recorder = VoiceRecorder()
 
+    private var startingRecording = false
     private var audioPlayer: AVAudioPlayer?
     private var emotionResetTask: Task<Void, Never>?
     private var pendingChatMessages: [QueuedChatMessage] = []
     private var chatQueueProcessing = false
-    private var pendingVoiceSegments: [URL] = []
+    private var pendingVoiceSegments: [(URL, APIClient)] = []
     private var voiceQueueProcessing = false
     var reconcileAlarms: (() async -> Void)?
 
@@ -42,8 +38,7 @@ final class CoachViewModel: ObservableObject {
         isSessionActive = false
         _ = SharedTaskStore.write(.empty)
         emotionResetTask?.cancel()
-        audioPlayer?.stop()
-        audioPlayer = nil
+        finishPlayback()
         recorder.discardSession()
         reconcileAlarms = nil
         pendingChatMessages.removeAll()
@@ -79,10 +74,7 @@ final class CoachViewModel: ObservableObject {
             let response = try await client.fetchRuntimeState(deviceId: deviceId)
             guard isSessionActive, revision == runtimeRevision else { return }
             isBackendReachable = true
-            if let payload = response.runtimeState, let nextState = payload.state, !nextState.isEmpty {
-                runtimeState = nextState
-                runtimeMetadata = payload.metadata
-            }
+            updateRuntime(response.runtimeState)
             if runtimeState != previous {
                 recordDiagnosticEvent(
                     kind: "state.changed",
@@ -101,13 +93,21 @@ final class CoachViewModel: ObservableObject {
         }
     }
 
+    private func updateRuntime(_ payload: RuntimeStatePayload?) {
+        guard let state = payload?.state, !state.isEmpty else {
+            runtimeState = "unknown"
+            runtimeMetadata = nil
+            return
+        }
+        runtimeState = state
+        runtimeMetadata = payload?.metadata
+    }
+
     private func applyRuntimeState(from response: ChatCoachResponse) {
-        guard let nextState = response.runtimeState?.state, !nextState.isEmpty else { return }
         // A refresh started before this reply must not overwrite the new state.
         runtimeRevision += 1
         let previous = runtimeState
-        runtimeState = nextState
-        runtimeMetadata = response.runtimeState?.metadata
+        updateRuntime(response.runtimeState)
         if runtimeState != previous {
             recordDiagnosticEvent(
                 kind: "state.changed",
@@ -127,9 +127,7 @@ final class CoachViewModel: ObservableObject {
         emotionResetTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 7 * 1_000_000_000)
             guard !Task.isCancelled, let self else { return }
-            if !self.isSending {
-                self.coachEmotion = .watching
-            }
+            self.coachEmotion = .watching
         }
     }
 
@@ -140,6 +138,10 @@ final class CoachViewModel: ObservableObject {
             recordDiagnosticEvent(kind: "voice.stop", summary: "Voice recording stopped.")
             await enqueueVoiceSegment(url: url, client: client)
         } else {
+            guard !startingRecording else { return }
+            startingRecording = true
+            defer { startingRecording = false }
+            finishPlayback()
             await recorder.start { [weak self] url in
                 Task { @MainActor in
                     await self?.enqueueVoiceSegment(url: url, client: client)
@@ -156,6 +158,7 @@ final class CoachViewModel: ObservableObject {
 
     func playVoiceMessage(_ url: URL) {
         guard isSessionActive else { return }
+        guard !recorder.isRecording, !startingRecording else { return }
         guard FileManager.default.fileExists(atPath: url.path) else {
             statusText = "Voice file missing"
             messages.append(CoachMessage(
@@ -165,20 +168,17 @@ final class CoachViewModel: ObservableObject {
             return
         }
 
+        finishPlayback()
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
             try session.setActive(true)
 
-            audioPlayer?.stop()
-            let player = try AVAudioPlayer(contentsOf: url)
-            player.prepareToPlay()
-            guard player.play() else {
-                throw VoicePlaybackError.playbackDidNotStart
-            }
-            audioPlayer = player
+            try startPlayback(AVAudioPlayer(contentsOf: url), speech: false)
             statusText = "Playing voice message"
         } catch {
+            finishPlayback()
+            deactivatePlayback()
             statusText = "Voice playback failed"
             messages.append(CoachMessage(
                 role: .system,
@@ -187,7 +187,59 @@ final class CoachViewModel: ObservableObject {
         }
     }
 
-    func send(_ text: String, visibleText: String? = nil, client: APIClient) async {
+    private func startPlayback(_ player: AVAudioPlayer, speech: Bool) throws {
+        player.delegate = self
+        guard player.prepareToPlay(), player.play() else {
+            throw VoiceMessageError.playbackDidNotStart
+        }
+        audioPlayer = player
+        isSpeaking = speech
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(interrupted(_:)), name: AVAudioSession.interruptionNotification, object: nil
+        )
+    }
+
+    @objc private func interrupted(_ notification: Notification) {
+        guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              type == AVAudioSession.InterruptionType.began.rawValue else { return }
+        finishPlayback()
+    }
+
+    private func deactivatePlayback() {
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        } catch {
+            recordDiagnosticEvent(kind: "audio.deactivate_failed", summary: "Could not restore audio session.")
+        }
+    }
+
+    private func finishPlayback(failed: Bool = false) {
+        guard let player = audioPlayer else { return }
+        NotificationCenter.default.removeObserver(self, name: AVAudioSession.interruptionNotification, object: nil)
+        player.stop()
+        audioPlayer = nil
+        if !recorder.isRecording { deactivatePlayback() }
+        if statusText == "Playing voice message" {
+            statusText = failed ? "Voice playback failed" : "Ready"
+        } else if failed && isSpeaking && statusText == "Ready" {
+            statusText = "Text only"
+        }
+        isSpeaking = false
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let id = ObjectIdentifier(player)
+        Task { @MainActor [weak self] in
+            guard let self, let active = self.audioPlayer, ObjectIdentifier(active) == id else { return }
+            self.finishPlayback(failed: !flag)
+        }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        audioPlayerDidFinishPlaying(player, successfully: false)
+    }
+
+    func send(_ text: String, visibleText: String? = nil, client: APIClient, audioURL: URL? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isSessionActive, !trimmed.isEmpty else { return }
         let visible = visibleText?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -200,25 +252,29 @@ final class CoachViewModel: ObservableObject {
         pendingChatMessages.append(QueuedChatMessage(
             text: trimmed,
             visibleText: visibleText,
-            requestId: UUID().uuidString
+            requestId: UUID().uuidString,
+            client: client,
+            audioURL: audioURL
         ))
         recordDiagnosticEvent(
             kind: "chat.enqueued",
             summary: "Queued user message.",
             detail: visibleText ?? trimmed
         )
-        await processChatQueue(client: client)
+        await processChatQueue()
     }
 
-    private func processChatQueue(client: APIClient) async {
+    private func processChatQueue() async {
         guard !chatQueueProcessing else { return }
         chatQueueProcessing = true
 
         while !pendingChatMessages.isEmpty {
             let queued = pendingChatMessages.removeFirst()
+            let client = queued.client
             if let visibleText = queued.visibleText {
-                messages.append(CoachMessage(role: .user, text: visibleText))
+                messages.append(CoachMessage(role: .user, text: visibleText, audioFileURL: queued.audioURL))
             }
+            emotionResetTask?.cancel()
             isSending = true
             coachEmotion = .thinking
             statusText = pendingChatMessages.isEmpty ? "Thinking" : "Thinking (\(pendingChatMessages.count) queued)"
@@ -242,42 +298,44 @@ final class CoachViewModel: ObservableObject {
                 }
             } catch {
                 guard isSessionActive else { return }
+                coachEmotion = .watching
                 statusText = "Chat failed"
                 messages.append(CoachMessage(role: .system, text: error.localizedDescription))
                 recordDiagnosticEvent(kind: "chat.failed", summary: "Chat failed.", detail: error.localizedDescription)
             }
         }
 
-        isSending = false
         chatQueueProcessing = false
-        if !pendingChatMessages.isEmpty {
-            await processChatQueue(client: client)
-        }
+        isSending = voiceQueueProcessing
     }
 
     private func enqueueVoiceSegment(url: URL, client: APIClient) async {
         guard isSessionActive else { return }
-        pendingVoiceSegments.append(url)
-        await processVoiceQueue(client: client)
+        pendingVoiceSegments.append((url, client))
+        await processVoiceQueue()
     }
 
-    private func processVoiceQueue(client: APIClient) async {
+    private func processVoiceQueue() async {
         guard !voiceQueueProcessing else { return }
         voiceQueueProcessing = true
 
         while !pendingVoiceSegments.isEmpty {
-            let url = pendingVoiceSegments.removeFirst()
+            let (url, client) = pendingVoiceSegments.removeFirst()
             isSending = true
             statusText = pendingVoiceSegments.isEmpty ? "Transcribing" : "Transcribing (\(pendingVoiceSegments.count) queued)"
 
             do {
                 let response = try await client.transcribeAudio(fileURL: url)
                 guard isSessionActive else { return }
-                messages.append(CoachMessage(role: .user, text: "Voice message", audioFileURL: url))
+                guard !response.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw VoiceMessageError.emptyTranscript
+                }
                 recordDiagnosticEvent(kind: "voice.transcribed", summary: "Voice segment transcribed.", detail: response.text)
-                await send(response.text, visibleText: "", client: client)
+                // Append the playable row with its queued turn, after any earlier reply.
+                await send(response.text, visibleText: "Voice message", client: client, audioURL: url)
             } catch {
                 guard isSessionActive else { return }
+                messages.append(CoachMessage(role: .user, text: "", audioFileURL: url))
                 statusText = "Voice failed"
                 messages.append(CoachMessage(
                     role: .system,
@@ -287,36 +345,22 @@ final class CoachViewModel: ObservableObject {
             }
         }
 
-        if !chatQueueProcessing {
-            isSending = false
-            statusText = "Ready"
-        }
         voiceQueueProcessing = false
-        if !pendingVoiceSegments.isEmpty {
-            await processVoiceQueue(client: client)
-        }
+        isSending = chatQueueProcessing
     }
 
     private func speak(_ text: String, client: APIClient) async {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        isSpeaking = true
-
         do {
-            let response = try await client.synthesizeSpeech(text: text)
-            guard isSessionActive else { return }
-            guard let data = response.audioData else {
-                isSpeaking = false
-                return
-            }
-            audioPlayer = try AVAudioPlayer(data: data)
-            audioPlayer?.prepareToPlay()
-            audioPlayer?.play()
+            let response = try await client.synthesizeSpeech(text: String(text.unicodeScalars.prefix(1200)))
+            guard isSessionActive, !recorder.isRecording, !startingRecording else { return }
+            guard let data = response.audioData else { throw VoiceMessageError.playbackDidNotStart }
+            finishPlayback()
+            try startPlayback(AVAudioPlayer(data: data), speech: true)
         } catch {
             guard isSessionActive else { return }
             statusText = "Text only"
         }
-
-        isSpeaking = false
     }
 
     func recordDiagnosticEvent(kind: String, summary: String, detail: String? = nil) {
@@ -338,12 +382,18 @@ private struct QueuedChatMessage {
     var text: String
     var visibleText: String?
     var requestId: String
+    var client: APIClient
+    var audioURL: URL?
 }
 
-private enum VoicePlaybackError: LocalizedError {
+private enum VoiceMessageError: LocalizedError {
     case playbackDidNotStart
+    case emptyTranscript
 
     var errorDescription: String? {
-        "The voice message could not start playing."
+        switch self {
+        case .playbackDidNotStart: "The voice message could not start playing."
+        case .emptyTranscript: "No speech was transcribed."
+        }
     }
 }

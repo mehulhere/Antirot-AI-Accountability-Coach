@@ -90,7 +90,8 @@ public class AlarmJob {
     }
 
     public boolean isLocalTest() {
-        return "test".equals(kind) && id != null && id.startsWith("local-test-");
+        return "test".equals(kind) && id != null && id.startsWith("local-test-")
+                && "local-test".equals(seriesId);
     }
 
     public AlarmJob localSnooze(int minutes) {
@@ -113,7 +114,53 @@ public class AlarmJob {
                 .put("requiresAcknowledgement", requiresAcknowledgement);
     }
 
+    boolean isDue(long now) {
+        return fireAtMillis != Long.MIN_VALUE && fireAtMillis <= now && now < expiresAtMillis;
+    }
+
+    boolean sameSchedule(AlarmJob other) {
+        return id.equals(other.id) && seriesId.equals(other.seriesId)
+                && generation == other.generation && fireAtMillis == other.fireAtMillis
+                && expiresAtMillis == other.expiresAtMillis;
+    }
+
+    private static long time(JSONObject json, String key, boolean optional) throws JSONException {
+        String millis = key + "Millis";
+        if (json.has(millis)) {
+            Object value = json.opt(millis);
+            if (value instanceof Long || value instanceof Integer) return ((Number) value).longValue();
+        } else {
+            if (optional && json.isNull(key)) return Long.MAX_VALUE;
+            long parsed = IsoDates.parse(json.optString(key), Long.MIN_VALUE);
+            if (parsed != Long.MIN_VALUE) return parsed;
+        }
+        throw new JSONException("Invalid alarm " + key);
+    }
+
     public static AlarmJob fromJson(JSONObject json) throws JSONException {
+        // The backend creates explicit-<id> series even for admin-supplied test IDs.
+        if ("local-test".equals(json.optString("seriesId"))) throw new JSONException("Reserved local series");
+        return parse(json);
+    }
+
+    static AlarmJob fromLocalJson(JSONObject json) throws JSONException {
+        if (!json.has("seriesId") || !json.has("generation")
+                || !json.has("fireAtMillis") || !json.has("expiresAtMillis")) {
+            throw new JSONException("Incomplete saved alarm");
+        }
+        return parse(json);
+    }
+
+    private static AlarmJob parse(JSONObject json) throws JSONException {
+        if (!(json.opt("id") instanceof String) || json.getString("id").trim().isEmpty()
+                || (json.has("seriesId") && (!(json.opt("seriesId") instanceof String)
+                || json.getString("seriesId").trim().isEmpty()))) {
+            throw new JSONException("Invalid alarm identity");
+        }
+        if (json.has("generation") && !(json.opt("generation") instanceof Long)
+                && !(json.opt("generation") instanceof Integer)) {
+            throw new JSONException("Invalid alarm generation");
+        }
         return new AlarmJob(
                 json.getString("id"),
                 json.optString("kind", "test"),
@@ -123,9 +170,9 @@ public class AlarmJob {
                 json.optString("severity", "normal"),
                 json.optString("title", "Antirot"),
                 json.optString("message", "Come back. Enough vanishing."),
-                json.optLong("fireAtMillis", IsoDates.parse(json.optString("fireAt"), System.currentTimeMillis() + 5_000L)),
+                time(json, "fireAt", false),
                 json.optBoolean("requiresAcknowledgement", true),
-                json.optLong("expiresAtMillis", IsoDates.parse(json.optString("expiresAt"), Long.MAX_VALUE))
+                time(json, "expiresAt", true)
         );
     }
 }

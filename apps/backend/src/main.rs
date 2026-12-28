@@ -44,10 +44,12 @@ pub struct AppState {
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
+    let directives = env::var(EnvFilter::DEFAULT_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "error,antirot_backend=info".to_string());
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env().add_directive("antirot_backend=info".parse()?),
-        )
+        .with_env_filter(EnvFilter::new(directives))
         .json()
         .init();
 
@@ -148,6 +150,21 @@ fn cors_layer(allowed_origins: &[String]) -> Result<CorsLayer> {
 }
 
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+                return;
+            }
+            Err(error) => warn!(%error, "SIGTERM handler unavailable, waiting for Ctrl-C"),
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
 }
 

@@ -37,7 +37,7 @@
                     <li><a href="https://github.com/mehulhere/Antirot" target="_blank" rel="noopener">GitHub</a></li>
                 </ul>
                 <a href="#download" class="btn-nav">Download</a>
-                <button class="nav-hamburger" id="nav-toggle" aria-label="Toggle navigation">
+                <button class="nav-hamburger" id="nav-toggle" aria-label="Toggle navigation" aria-controls="nav-links" aria-expanded="false">
                     <span></span>
                 </button>
             </div>
@@ -71,11 +71,11 @@
                                     </div>
                                     <span class="btn-download-arrow">-&gt;</span>
                                 </a>
-                                <a href="https://testflight.apple.com" class="btn-download" target="_blank" rel="noopener">
-                                    <div class="btn-download-icon-wrap">IPA</div>
+                                <a href="#ios-install" class="btn-download">
+                                    <div class="btn-download-icon-wrap">iOS</div>
                                     <div class="btn-download-text">
-                                        <span class="btn-download-sub">Download for</span>
-                                        <span class="btn-download-main">iOS</span>
+                                        <span class="btn-download-sub">By invitation</span>
+                                        <span class="btn-download-main">TestFlight</span>
                                     </div>
                                     <span class="btn-download-arrow">-&gt;</span>
                                 </a>
@@ -133,7 +133,7 @@
                 <div class="container stat-strip-inner">
                     <div class="stat-item animate-on-scroll">
                         <span class="stat-value" id="stat-users">0</span>
-                        <span class="stat-label">Rotters challenged</span>
+                        <span class="stat-label">Homepage visits</span>
                     </div>
                     <div class="stat-item animate-on-scroll">
                         <span class="stat-value" data-target="4">4</span>
@@ -237,14 +237,14 @@
                         <article class="install-card animate-on-scroll">
                             <span class="install-kicker">Android</span>
                             <h3>Install the APK directly</h3>
-                            <p>Download the APK, allow installation from your browser or file manager, then sign in and register the device with the backend.</p>
+                            <p>Download the APK, allow installation from your browser or file manager, then sign in with Google. The app registers your device automatically.</p>
                             <a href="https://github.com/mehulhere/Antirot/releases/latest/download/antirot.apk" class="btn-primary" rel="noopener">Download signed Android APK</a>
                         </article>
-                        <article class="install-card animate-on-scroll">
+                        <article class="install-card animate-on-scroll" id="ios-install">
                             <span class="install-kicker">iOS</span>
                             <h3>Install through TestFlight</h3>
                             <p>Open your Antirot invitation on your iPhone and follow the TestFlight installation steps.</p>
-                            <a href="https://testflight.apple.com" class="btn-primary" target="_blank" rel="noopener">Open TestFlight</a>
+                            <a href="https://testflight.apple.com" class="btn-primary" target="_blank" rel="noopener">About TestFlight</a>
                         </article>
                         <article class="install-card secondary-card animate-on-scroll">
                             <span class="install-kicker">Developers</span>
@@ -268,7 +268,7 @@
                         </p>
                         <div class="hero-actions centered-actions">
                             <a href="https://github.com/mehulhere/Antirot/releases/latest/download/antirot.apk" class="btn-primary" rel="noopener">Download signed Android APK</a>
-                            <a href="https://testflight.apple.com" class="btn-secondary" target="_blank" rel="noopener">Open TestFlight</a>
+                            <a href="#ios-install" class="btn-secondary">iOS invitation instructions</a>
                         </div>
                     </div>
                 </div>
@@ -338,11 +338,18 @@
                 const protocol = window.location.protocol;
                 const hostname = window.location.hostname;
                 let apiOrigin = `${protocol}//api.${hostname}`;
-                if (hostname.includes('localhost') || hostname.includes('127.0.0.1')) {
+                if (hostname === 'www.antirot.org' || hostname === 'antirot.org') {
+                    apiOrigin = 'https://api.antirot.org';
+                } else if (hostname.includes('localhost') || hostname.includes('127.0.0.1')) {
                     apiOrigin = 'http://127.0.0.1:8787';
                 }
 
-                const hasVisited = localStorage.getItem('antirot_visited');
+                let hasVisited = true;
+                try {
+                    hasVisited = Boolean(localStorage.getItem('antirot_visited'));
+                } catch {
+                    // Without storage we can display the count but cannot deduplicate visits.
+                }
                 let url = `${apiOrigin}/v1/visits`;
                 if (hasVisited) {
                     url += '?increment=false';
@@ -351,9 +358,16 @@
                 const response = await fetch(url);
                 if (response.ok) {
                     const data = await response.json();
+                    if (!Number.isSafeInteger(data?.count) || data.count < 0) throw new Error('Invalid count');
                     if (counterEl) animateCount(counterEl, data.count, 1400);
                     animateCount(statUsersEl, data.count, 1600);
-                    localStorage.setItem('antirot_visited', 'true');
+                    if (!hasVisited) {
+                        try {
+                            localStorage.setItem('antirot_visited', 'true');
+                        } catch {
+                            // The count remains valid even if storage is full.
+                        }
+                    }
                 } else {
                     if (counterEl) counterEl.textContent = '...';
                     statUsersEl.textContent = '-';
@@ -397,7 +411,12 @@
         const navLinks = document.getElementById('nav-links');
         if (navToggle && navLinks) {
             navToggle.addEventListener('click', () => {
-                navLinks.classList.toggle('open');
+                navToggle.setAttribute('aria-expanded', String(navLinks.classList.toggle('open')));
+            });
+            navLinks.addEventListener('click', (event) => {
+                if (!event.target.closest('a')) return;
+                navLinks.classList.remove('open');
+                navToggle.setAttribute('aria-expanded', 'false');
             });
         }
     </script>

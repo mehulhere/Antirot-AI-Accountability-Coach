@@ -176,9 +176,11 @@ pub struct WorkspaceDevicesResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateAlarmRequest {
+    #[serde(default, deserialize_with = "deserialize_alarm_id")]
     pub id: Option<String>,
     pub device_id: String,
     pub kind: Option<AlarmKind>,
+    #[serde(default, deserialize_with = "deserialize_alarm_severity")]
     pub severity: Option<String>,
     pub title: String,
     pub message: String,
@@ -283,6 +285,34 @@ pub struct DeliveryState {
 mod alarm_contract_tests {
     use super::*;
 
+    fn alarm_request() -> serde_json::Value {
+        serde_json::json!({
+            "deviceId": "test", "title": "Example", "message": "Test",
+            "fireAt": "2026-01-01T10:00:00Z"
+        })
+    }
+
+    #[test]
+    fn alarm_creation_requires_reconcilable_ids_and_mobile_severity() {
+        let mut request = alarm_request();
+        let defaults: CreateAlarmRequest = serde_json::from_value(request.clone()).unwrap();
+        assert!(!defaults.normalized_id().is_empty());
+        assert_eq!(defaults.normalized_severity(), "normal");
+        for id in ["", "  "] {
+            request["id"] = id.into();
+            assert!(serde_json::from_value::<CreateAlarmRequest>(request.clone()).is_err());
+        }
+        request["id"] = "fixed".into();
+        for severity in ["normal", "loud", "urgent"] {
+            request["severity"] = severity.into();
+            let parsed: CreateAlarmRequest = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(parsed.normalized_id(), "fixed");
+            assert_eq!(parsed.normalized_severity(), severity);
+        }
+        request["severity"] = "high".into();
+        assert!(serde_json::from_value::<CreateAlarmRequest>(request).is_err());
+    }
+
     #[test]
     fn canonical_alarm_kinds_serialize_to_mobile_contract_values() {
         let cases = [
@@ -304,6 +334,11 @@ mod alarm_contract_tests {
                 format!("\"{expected}\"")
             );
             assert_eq!(kind.as_str(), expected);
+            assert_eq!(AlarmKind::parse(expected), Some(kind));
+            let mut request = alarm_request();
+            request["kind"] = expected.into();
+            let parsed: CreateAlarmRequest = serde_json::from_value(request).unwrap();
+            assert_eq!(parsed.kind, Some(kind));
         }
     }
 }
@@ -314,6 +349,26 @@ pub struct HealthResponse {
     pub ok: bool,
     pub service: &'static str,
     pub current_time_ist: String,
+}
+
+fn deserialize_alarm_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let id = Option::<String>::deserialize(deserializer)?;
+    if id.as_deref().is_some_and(|value| value.trim().is_empty()) {
+        return Err(serde::de::Error::custom("alarm id must not be blank"));
+    }
+    Ok(id)
+}
+
+fn deserialize_alarm_severity<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let severity = Option::<String>::deserialize(deserializer)?;
+    match severity.as_deref() {
+        None | Some("normal" | "loud" | "urgent") => Ok(severity),
+        _ => Err(serde::de::Error::custom("invalid alarm severity")),
+    }
 }
 
 impl CreateAlarmRequest {

@@ -5,6 +5,7 @@ struct StatsView: View {
     @EnvironmentObject private var coach: CoachViewModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var loadRevision = 0
     @State private var stats: StatsResponse?
     @State private var statusText = "Loading stats..."
     @State private var summaryText = ""
@@ -183,7 +184,7 @@ struct StatsView: View {
 
     private func timeComposition(_ period: StatsPeriodResponse) -> some View {
         let rows = [
-            StatsCompositionRow(label: "Work", minutes: period.workMinutes, tint: .arAccent),
+            StatsCompositionRow(label: "Productive work", minutes: StatsPresentation.productiveMinutes(period), tint: .arAccent),
             StatsCompositionRow(label: "Idle", minutes: period.idleMinutes, tint: .arTextSecondary),
             StatsCompositionRow(
                 label: "Unproductive desk",
@@ -227,19 +228,29 @@ struct StatsView: View {
 
     @MainActor
     private func loadStats() async {
+        loadRevision += 1
+        let revision = loadRevision
         isLoading = true
-        defer { isLoading = false }
+        defer { if revision == loadRevision { isLoading = false } }
 
         do {
-            stats = try await client.fetchStats()
+            let updated = try await client.fetchStats()
+            guard revision == loadRevision, !Task.isCancelled else { return }
+            if stats?.today != updated.today || stats?.checkedTasksTotal != updated.checkedTasksTotal {
+                summaryText = ""
+            }
+            stats = updated
             statusText = "Updated \(Date().formatted(date: .omitted, time: .shortened))"
         } catch {
+            guard revision == loadRevision, !Task.isCancelled else { return }
             statusText = "Stats load failed: \(error.localizedDescription)"
         }
     }
 
     @MainActor
     private func summarizeToday() async {
+        guard coach.isSessionActive, !isSummarizing else { return }
+        let source = stats
         isSummarizing = true
         defer { isSummarizing = false }
 
@@ -247,12 +258,15 @@ struct StatsView: View {
             let response = try await client.chat(
                 message: "Summarize what all was done today. Use the work log and task memory. Be concise, specific, and separate done work from unfinished work."
             )
-            summaryText = response.reply
-            if let nextState = response.runtimeState?.state, !nextState.isEmpty {
-                coach.runtimeState = nextState
-                coach.runtimeMetadata = response.runtimeState?.metadata
+            guard coach.isSessionActive else { return }
+            if stats?.today == source?.today, stats?.checkedTasksTotal == source?.checkedTasksTotal {
+                summaryText = response.reply
             }
+            await coach.refreshRuntimeState(client: client, deviceId: settings.deviceId)
+            await coach.reconcileAlarms?()
         } catch {
+            guard coach.isSessionActive, stats?.today == source?.today,
+                  stats?.checkedTasksTotal == source?.checkedTasksTotal else { return }
             summaryText = error.localizedDescription
         }
     }
@@ -268,6 +282,10 @@ struct StatsView: View {
 }
 
 enum StatsPresentation {
+    static func productiveMinutes(_ period: StatsPeriodResponse) -> Int {
+        max(0, period.workMinutes - period.unproductiveDeskMinutes)
+    }
+
     static func compositionRatio(minutes: Int, total: Int) -> CGFloat {
         guard total > 0 else { return 0 }
         return min(max(CGFloat(minutes) / CGFloat(total), 0), 1)

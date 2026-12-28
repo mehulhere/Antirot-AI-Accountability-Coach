@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import UserNotifications
 
-// Separate centers serve APNs, alarm actions and the foreground. MainActor alone
+// APNs, alarm actions and the foreground share a center. MainActor alone
 // still permits a second fetch while a previous poll awaits the OS or server.
 @MainActor
 final class AlarmPollQueue {
@@ -41,6 +41,13 @@ struct PendingAlarmAdapters {
         defaults.set(saved, forKey: key)
     }
 
+    var allIds: Set<String> { Set(series.values.flatMap { $0 }) }
+
+    func adapterIds(for alarm: AlarmJob) -> Set<String> {
+        let candidates = ["alarmkit:" + alarm.id, "notification:" + alarm.id]
+        return Set(series[alarm.seriesId] ?? []).intersection(candidates)
+    }
+
     func cancellationIds(for tombstone: AlarmCancellationTombstone) -> Set<String> {
         Set(tombstone.localAlarmIds + (series[tombstone.seriesId] ?? []))
     }
@@ -60,8 +67,16 @@ final class AlarmCenter: ObservableObject {
     @Published var lastMessage: String = "No alarms scheduled"
     @Published var lastErrorDetails: String?
 
+    static let appSettings = SettingsStore()
+    static let shared: AlarmCenter = {
+        let center = AlarmCenter()
+        center.settings = appSettings
+        return center
+    }()
+
     private static let pollQueue = AlarmPollQueue()
     private var settings: SettingsStore?
+    private var widgetWriteFailures = Set<String>()
     private var localAdapterIds: [String: String] = [:]
 
     var nextReminderAlarms: [AlarmJob] {
@@ -103,35 +118,47 @@ final class AlarmCenter: ObservableObject {
         if AlarmKitCenter.canSchedule { await pollPendingAlarms() }
     }
 
-    func registerDevice() async {
+    func registerDevice(remotePush: Bool = false) async {
         guard let settings else { return }
+        let deviceId = settings.deviceId
         let client = APIClient(baseURL: settings.baseURL, apiToken: settings.apiToken)
+        func current() -> Bool {
+            settings.deviceId == deviceId && settings.isCurrentDevice(deviceId) &&
+                settings.apiToken == client.apiToken && settings.baseURL == client.baseURL
+        }
+        let pushToken = remotePush ? PushTokenStore.currentToken() : settings.pushToken
+        let usage = await ScreenTimeCenter.currentCapability()
+        guard current() else { return }
         do {
             let response = try await client.registerDevice(DeviceRegistrationRequest(
-                deviceId: settings.deviceId,
+                deviceId: deviceId,
                 platform: "ios",
                 appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
-                notificationCapability: notificationCapability,
-                usageCapability: await ScreenTimeCenter.currentCapability(),
-                pushProvider: settings.pushToken.isEmpty ? nil : "apns",
-                pushToken: settings.pushToken.isEmpty ? nil : settings.pushToken
+                notificationCapability: remotePush ? "remote_notification" : notificationCapability,
+                usageCapability: usage,
+                pushProvider: pushToken.isEmpty ? nil : "apns",
+                pushToken: pushToken.isEmpty ? nil : pushToken
             ))
-            if let deviceToken = response.deviceToken {
-                settings.apiToken = deviceToken
-            }
-            settings.registered = response.ok
-            settings.statusMessage = response.message ?? "Registered as \(response.deviceId)"
+            guard current(), response.deviceId == deviceId else { return }
+            try settings.completeRegistration(ok: response.ok, token: response.deviceToken, message: response.message)
+            guard !remotePush else { return }
             lastMessage = settings.statusMessage
             lastErrorDetails = nil
         } catch {
-            settings.statusMessage = "Registration failed"
-            lastMessage = settings.statusMessage
-            recordError("Registration failed", error)
+            guard current() else { return }
+            if remotePush && !(error is SettingsStore.SessionError) {
+                print("🔴 FALLBACK: APNs token backend registration failed - Reason: \(error.localizedDescription) - Impact: backend wake pushes may not reach this device until next manual registration")
+                return
+            }
+            settings.statusMessage = (error as? SettingsStore.SessionError)?.localizedDescription ?? "Registration failed"
+            recordError(settings.statusMessage, error)
         }
     }
 
-    func pollPendingAlarms() async {
-        guard let settings, !settings.apiToken.isEmpty else { return }
+    @discardableResult
+    func pollPendingAlarms() async -> UIBackgroundFetchResult {
+        guard let settings, !settings.apiToken.isEmpty else { return .noData }
+        var result = UIBackgroundFetchResult.noData
         let deviceId = settings.deviceId
         let token = settings.apiToken
         let server = settings.baseURL
@@ -152,6 +179,7 @@ final class AlarmCenter: ObservableObject {
                 let cancelled = await cancelObsoleteSeries(response.cancellations, pending: pending)
                 var confirmations: [ScheduledAlarmConfirmation] = []
                 var failures = cancelled.failedLocalIds.count
+                var warnings = Set<String>()
                 for alarm in response.alarms.sorted(by: { $0.fireAt < $1.fireAt }) {
                     guard current() else { return }
                     guard canSchedule, let deliveryToken = alarm.deliveryToken else {
@@ -159,9 +187,16 @@ final class AlarmCenter: ObservableObject {
                         continue
                     }
                     do {
-                        let localAlarmId = try await schedule(alarm)
+                        let localAlarmId = try await schedule(alarm, pending: pending)
+                        if localAlarmId.hasPrefix("notification:") {
+                            warnings.insert("AlarmKit unavailable. Using notifications.")
+                        }
+                        if widgetWriteFailures.contains(alarm.id) {
+                            warnings.insert("Widget app-group storage unavailable.")
+                        }
                         guard current() else {
                             _ = await cancelLocalAlarm(localAlarmId)
+                            forgetSchedule(alarm.id)
                             SharedTaskStore.clearCancelledSeries([alarm.seriesId])
                             return
                         }
@@ -174,27 +209,37 @@ final class AlarmCenter: ObservableObject {
                     }
                 }
                 guard current() else { return }
-                _ = try await client.reconcileAlarms(AlarmReconcileRequest(
+                let responseCounts = try await client.reconcileAlarms(AlarmReconcileRequest(
                     deviceId: deviceId,
                     scheduled: confirmations,
                     cancelledSeriesIds: cancelled.confirmedSeriesIds
                 ))
                 pending.remove(Set(confirmations.map(\.localAlarmId)))
                 guard current() else { return }
+                if failures > 0 {
+                    result = .failed
+                } else if responseCounts.scheduledCount > 0 || responseCounts.cancellationCount > 0 {
+                    result = .newData
+                }
                 if failures == 0 && !canSchedule {
                     lastMessage = "Allow alarms or notifications to schedule reminders."
                     lastErrorDetails = nil
                 } else if failures == 0 {
                     lastMessage = confirmations.isEmpty ? "Alarms reconciled" : "Scheduled \(confirmations.count) alarm(s)"
+                    if !warnings.isEmpty { lastMessage += ". " + warnings.sorted().joined(separator: " ") }
                     lastErrorDetails = nil
                 } else {
                     lastMessage = "Some alarms could not be updated. Reconciliation will retry."
                     lastErrorDetails = "🔴 FALLBACK: partial alarm reconciliation - Reason: \(failures) local updates failed - Impact: only successful changes were confirmed"
                 }
             } catch {
-                if current() { recordError("Poll failed", error) }
+                if current() {
+                    result = .failed
+                    recordError("Poll failed", error)
+                }
             }
         }
+        return result
     }
 
     func reconcileAlarms() async {
@@ -218,7 +263,9 @@ final class AlarmCenter: ObservableObject {
             if succeeded {
                 pending.remove(ids)
                 confirmedSeriesIds.append(tombstone.seriesId)
-                scheduledAlarms.removeAll { $0.seriesId == tombstone.seriesId }
+                for alarm in scheduledAlarms where alarm.seriesId == tombstone.seriesId {
+                    forgetSchedule(alarm.id)
+                }
                 localAdapterIds = localAdapterIds.filter { _, localAdapterId in
                     !ids.contains(localAdapterId)
                 }
@@ -246,25 +293,70 @@ final class AlarmCenter: ObservableObject {
         return false
     }
 
-    func scheduleTestAlarm(severity: AlarmJob.Severity) async {
-        do {
-            _ = try await schedule(.test(severity: severity))
-        } catch {
-            recordError("Test alarm failed", error)
+    private func forgetSchedule(_ id: String) {
+        localAdapterIds.removeValue(forKey: id)
+        widgetWriteFailures.remove(id)
+        scheduledAlarms.removeAll { $0.id == id }
+    }
+
+    func retireDevice(_ deviceId: String) {
+        let pending = PendingAlarmAdapters(deviceId: deviceId)
+        let ids = Set(localAdapterIds.values).union(pending.allIds)
+        localAdapterIds.removeAll()
+        widgetWriteFailures.removeAll()
+        scheduledAlarms.removeAll()
+        Task {
+            await Self.pollQueue.run { [self] in
+                for id in ids {
+                    if await cancelLocalAlarm(id) { pending.remove([id]) }
+                }
+            }
         }
     }
 
-    func schedule(_ alarm: AlarmJob) async throws -> String {
+    func scheduleTestAlarm(severity: AlarmJob.Severity) async {
+        let owner = settings?.deviceId
+        do {
+            _ = try await schedule(.test(severity: severity))
+            guard owner == settings?.deviceId else { return }
+            lastErrorDetails = nil
+        } catch {
+            guard owner == settings?.deviceId else { return }
+            recordError("Test alarm failed", error)
+            lastMessage = "Test alarm failed: \(error.localizedDescription)"
+        }
+    }
+
+    func schedule(_ alarm: AlarmJob, pending: PendingAlarmAdapters? = nil) async throws -> String {
+        var existing = pending?.adapterIds(for: alarm) ?? []
         if let localAdapterId = localAdapterIds[alarm.id] {
-            return localAdapterId
+            if let cached = scheduledAlarms.first(where: { $0.id == alarm.id }),
+               cached.matchesSchedule(alarm), existing.isSubset(of: [localAdapterId]) {
+                return localAdapterId
+            }
+            existing.insert(localAdapterId)
+        }
+        let owner = settings?.deviceId
+        for id in existing {
+            guard await cancelLocalAlarm(id) else { throw AlarmScheduleError.replacementFailed }
+            pending?.remove([id])
+            if localAdapterIds[alarm.id] == id {
+                forgetSchedule(alarm.id)
+            }
         }
 
+        guard owner == settings?.deviceId else { throw CancellationError() }
         let soundChoice = alarmSoundChoice(for: alarm.severity)
         let soundName = soundChoice.name
         let scheduledWithAlarmKit = try await AlarmKitCenter.schedule(alarm, soundName: soundName)
         if scheduledWithAlarmKit {
+            guard owner == settings?.deviceId else {
+                _ = await AlarmKitCenter.cancel(alarm)
+                throw CancellationError()
+            }
             scheduledAlarms.append(alarm)
             let widgetUpdated = writeCurrentTaskSnapshot(for: alarm)
+            if !widgetUpdated { widgetWriteFailures.insert(alarm.id) }
             alarmKitStatus = AlarmKitCenter.authorizationLabel()
             let soundMessage = "Real AlarmKit alarm scheduled with \(soundChoice.label)"
             lastMessage = widgetUpdated ? soundMessage : "\(soundMessage). Widget app-group storage unavailable."
@@ -277,17 +369,22 @@ final class AlarmCenter: ObservableObject {
         content.title = alarm.title
         content.body = alarm.message
         content.sound = UNNotificationSound(named: UNNotificationSoundName(rawValue: soundName))
-        content.categoryIdentifier = AlarmNotificationActions.categoryIdentifier
+        if !alarm.isLocalTest { content.categoryIdentifier = AlarmNotificationActions.categoryIdentifier }
         content.userInfo = ["alarmId": alarm.id]
 
         let delay = max(1, alarm.fireAt.timeIntervalSinceNow)
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: delay, repeats: false)
         let request = UNNotificationRequest(identifier: alarm.id, content: content, trigger: trigger)
         try await UNUserNotificationCenter.current().add(request)
+        guard owner == settings?.deviceId else {
+            _ = await cancelLocalAlarm("notification:" + alarm.id)
+            throw CancellationError()
+        }
         scheduledAlarms.append(alarm)
         let localAdapterId = "notification:\(alarm.id)"
         localAdapterIds[alarm.id] = localAdapterId
         let widgetUpdated = writeCurrentTaskSnapshot(for: alarm)
+        if !widgetUpdated { widgetWriteFailures.insert(alarm.id) }
         let scheduleMessage = "AlarmKit unavailable; scheduled notification fallback with \(soundChoice.label)"
         lastMessage = widgetUpdated ? scheduleMessage : "\(scheduleMessage). Widget app-group storage unavailable."
         return localAdapterId
@@ -367,6 +464,20 @@ final class AlarmCenter: ObservableObject {
             error.localizedDescription,
             String(describing: error)
         ].joined(separator: "\n\n")
+    }
+}
+
+private enum AlarmScheduleError: Error {
+    case replacementFailed
+}
+
+extension AlarmJob {
+    var isLocalTest: Bool { seriesId == "local-test" && kind == .test && deliveryToken == nil }
+
+    func matchesSchedule(_ other: AlarmJob) -> Bool {
+        var previous = self
+        previous.deliveryToken = other.deliveryToken
+        return previous == other
     }
 }
 

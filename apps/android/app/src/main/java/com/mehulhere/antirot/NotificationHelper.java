@@ -79,7 +79,7 @@ public final class NotificationHelper {
         return "Auto: normal + loud";
     }
 
-    private static Uri bundledAlarmSound(Context context, String severity) {
+    static Uri bundledAlarmSound(Context context, String severity) {
         int resource = "normal".equals(severity) ? R.raw.antirot_normal : R.raw.antirot_loud;
         return Uri.parse("android.resource://" + context.getPackageName() + "/" + resource);
     }

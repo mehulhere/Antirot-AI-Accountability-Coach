@@ -145,7 +145,9 @@ struct MemorySnapshotsView: View {
     }
 
     private func saveSnapshot() async {
+        guard !isLoading, coach.isSessionActive else { return }
         isLoading = true
+        defer { isLoading = false }
         statusText = "Saving snapshot..."
         do {
             let response = try await client.createMemorySnapshot(CreateMemorySnapshotRequest(
@@ -159,7 +161,8 @@ struct MemorySnapshotsView: View {
                 summary: "Manual memory snapshot saved.",
                 detail: response.snapshot.id
             )
-            await loadSnapshots()
+            guard coach.isSessionActive else { return }
+            await reloadSnapshots(outcome: statusText)
         } catch {
             statusText = "Save failed: \(error.localizedDescription)"
             coach.recordDiagnosticEvent(
@@ -168,24 +171,34 @@ struct MemorySnapshotsView: View {
                 detail: error.localizedDescription
             )
         }
-        isLoading = false
     }
 
     private func loadSnapshots() async {
+        guard !isLoading else { return }
         isLoading = true
+        defer { isLoading = false }
         statusText = "Loading snapshots..."
+        await reloadSnapshots()
+    }
+
+    private func reloadSnapshots(outcome: String? = nil) async {
         do {
             let response = try await client.fetchMemorySnapshots()
             snapshots = response.snapshots
-            statusText = "Loaded \(response.snapshots.count)/\(response.retentionLimit) snapshots."
+            statusText = outcome ?? "Loaded \(response.snapshots.count)/\(response.retentionLimit) snapshots."
         } catch {
-            statusText = "Load failed: \(error.localizedDescription)"
+            statusText = (outcome.map { $0 + " " } ?? "") + "Load failed: \(error.localizedDescription)"
         }
-        isLoading = false
     }
 
     private func restoreSnapshot(_ snapshot: MemorySnapshotSummary) async {
+        guard !isLoading, coach.isSessionActive else { return }
+        isLoading = true
         restoringSnapshotId = snapshot.id
+        defer {
+            restoringSnapshotId = nil
+            isLoading = false
+        }
         statusText = "Restoring snapshot..."
         do {
             let response = try await client.restoreMemorySnapshot(id: snapshot.id)
@@ -195,8 +208,13 @@ struct MemorySnapshotsView: View {
                 summary: "Memory snapshot restored.",
                 detail: response.snapshot.id
             )
+            guard coach.isSessionActive else { return }
+            if response.restoredRuntimeState {
+                await coach.reconcileAlarms?()
+            }
             await coach.refreshRuntimeState(client: client, deviceId: settings.deviceId)
-            await loadSnapshots()
+            guard coach.isSessionActive else { return }
+            await reloadSnapshots(outcome: statusText)
         } catch {
             statusText = "Restore failed: \(error.localizedDescription)"
             coach.recordDiagnosticEvent(
@@ -205,7 +223,6 @@ struct MemorySnapshotsView: View {
                 detail: error.localizedDescription
             )
         }
-        restoringSnapshotId = nil
     }
 }
 

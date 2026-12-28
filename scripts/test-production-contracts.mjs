@@ -9,8 +9,10 @@ const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const functionBody = (source, name) => {
     const start = source.indexOf(`function ${name}(`);
     assert.notEqual(start, -1, `missing ${name}`);
-    const next = source.indexOf("\nfunction ", start + 1);
-    return source.slice(start, next === -1 ? source.length : next);
+    const indent = source.slice(source.lastIndexOf("\n", start) + 1, start).match(/^ */u)[0];
+    const end = source.indexOf("\n" + indent + "}", start);
+    assert.ok(end > start, "Missing closing brace for " + name);
+    return source.slice(start, end);
 };
 const asyncFunctionBody = (source, name) => {
     const start = source.indexOf(`async fn ${name}(`);
@@ -60,7 +62,7 @@ try {
 }
 
 for (const [name, source] of [["iOS", swiftApi], ["Android", androidApi]]) {
-    const paths = [...source.matchAll(/(?:path:\s*|request\("[A-Z]+",\s*|String path =\s*)"(\/[A-Za-z][^"\\]*)/gu)].map((match) => match[1]);
+    const paths = [...source.matchAll(/(?:path:\s*|multipartAudioRequest\(\s*|request\("[A-Z]+",\s*|String path =\s*)"(\/[A-Za-z][^"\\]*)/gu)].map((match) => match[1]);
     assert.ok(paths.length > 0, `${name} path audit found no endpoints`);
     assert.deepEqual(paths.filter((path) => !path.startsWith("/v1/")), [], `${name} contains unversioned production endpoints`);
     assert.doesNotMatch(source, /\/v1\/(?:test|admin)(?:\/|\b)/u, `${name} must not depend on test/admin endpoints`);
@@ -76,11 +78,9 @@ assert.match(frontend, /JSON\.stringify\(\{ message:\s*trimmed,\s*requestId \}\)
 assert.match(backendModels, /pub request_id:\s*String/u, "backend must require requestId rather than silently generating one");
 assert.match(backendMain, /chat_concurrency:\s*Arc<Semaphore>/u, "chat provider calls must have a global concurrency ceiling");
 assert.match(routes, /chat_concurrency[\s\S]{0,240}try_acquire_owned/u, "chat must reject overload before entering provider orchestration");
-const providerSend = backendLlm.indexOf(".send()", backendLlm.indexOf("while loop_count < max_loops"));
-const releasedLease = backendLlm.lastIndexOf("drop(client);", providerSend);
-const reacquiredLease = backendLlm.indexOf("client = pool.get().await?;", providerSend);
-assert.ok(releasedLease !== -1 && releasedLease < providerSend, "chat must release its database lease before provider network waits");
-assert.ok(reacquiredLease > providerSend, "chat must reacquire a database lease only after the provider response");
+const providerLoop = backendLlm.match(/ {4}while loop_count < max_loops \{([\s\S]*?)\n {4}\}/u)?.[1] ?? "";
+assert.match(providerLoop, /drop\(client\);\s*[^;]*\.send\(\)\s*\.await[\s\S]*client = pool\.get\(\)\.await\?;/u,
+    "chat must release the database lease across the provider wait and reacquire it in the same loop");
 assert.match(backendMain, /speech_concurrency:\s*Arc<Semaphore>/u, "paid speech calls must have a global concurrency ceiling");
 assert.match(routes, /reserve_daily_provider_usage/u, "paid provider calls must reserve persistent daily quota");
 assert.match(routes, /"speech_stt_bytes"[\s\S]{0,240}bytes\.len\(\)/u, "STT quota must be charged by uploaded bytes");
@@ -100,7 +100,7 @@ assert.match(routes, /auth_logout[\s\S]{0,800}session_version\s*=\s*session_vers
 assert.doesNotMatch(routes, /ON CONFLICT \(email\) DO UPDATE/u, "Google sign-in must not silently link a new subject by reusable email");
 assert.match(routes, /email is already registered[\s\S]{0,160}explicit account-link/u, "email collisions must require an authenticated linking flow");
 assert.match(routes, /MAX_ALARM_RECONCILE_ITEMS/u, "alarm reconciliation arrays must be bounded");
-assert.match(routes, /LIMIT \$2/u, "alarm cancellation tombstones must be paginated or bounded");
+assert.match(asyncFunctionBody(routes, "pending_alarms"), /cancellation_confirmed_at IS NULL[^"]*GROUP BY series_id[^"]*LIMIT \$2",\s*&\[&query\.device_id, &\(MAX_ALARM_RECONCILE_ITEMS as i64\)\]/u, "alarm cancellation tombstones must be paginated or bounded");
 assert.match(routes, /attempt_count\s*=\s*attempt_count\s*\+\s*1/u, "pairing sessions must record claim attempts");
 assert.match(backendDb, /MakeRustlsConnect/u, "remote PostgreSQL must use verified TLS");
 assert.match(backendDb, /required_schema_objects/u, "migration baselining must verify the complete required schema");
@@ -138,17 +138,21 @@ assert.match(androidMain, /private void resetBackendSession\(\) \{\s*clearCoachS
 assert.match(androidScheduler, /void resetBackendSession\(SettingsStore settings\) \{\s*synchronized \(LOCK\) \{\s*settings\.resetBackendSession\(\);\s*cancelAll\(\);/u, "Android logout must reset credentials and cancel alarms under the scheduler lock");
 const transcription = androidMain.slice(androidMain.indexOf(".transcribeAudio(file,"), androidMain.indexOf("private void refreshRuntimeState"));
 assert.match(transcription, /if \(session != coachSession\) \{\s*return;\s*\}[\s\S]*sendCoachMessage/u, "a delayed Android transcript must not enter the new account's chat");
-assert.doesNotMatch(androidApi.slice(androidApi.indexOf("private String request(")), /settings\.getApiToken\(/u, "Android worker threads must not adopt a later login's credentials");
+const requestStart = androidApi.indexOf("private String request(");
+assert.ok(requestStart >= 0);
+assert.doesNotMatch(androidApi.slice(requestStart), /settings\.getApiToken\(/u, "Android worker threads must not adopt a later login's credentials");
 
 const atomicBatch = asyncFunctionBody(backendLlm, "execute_tool_batch_atomically");
 assert.equal((atomicBatch.match(/client\.transaction\(\)/gu) || []).length, 1, "one provider tool batch must use one database transaction");
+assert.match(atomicBatch, /if !outcome\.is_success\(\) \{[\s\S]*?transaction\.rollback\(\)\.await\?;\s*return Err\(/u);
+assert.equal(atomicBatch.match(/transaction\.commit\(\)/gu)?.length, 1);
 assert.match(atomicBatch, /for \(call, decoded\)[\s\S]*transaction\.rollback\(\)[\s\S]*transaction\.commit\(\)/u, "a failed tool must roll back the whole batch before the sole commit");
 assert.match(backendLlm, /execute_tool_batch_atomically\([\s\S]{0,500}calls\.into_iter\(\)\.zip\(decoded_calls\)/u, "orchestration must submit the complete provider batch atomically");
 
 assert.match(swiftApi, /maxAudioUploadBytes\s*=\s*25 \* 1024 \* 1024/u, "iOS must bound audio before loading it into memory");
-assert.match(swiftApi, /fileSize[\s\S]{0,500}maxAudioUploadBytes/u, "iOS must reject oversized audio before Data(contentsOf:)");
+assert.match(swiftApi, /guard fileSize <= Self\.maxAudioUploadBytes else \{\s*throw [^}]+\}\s*let audioData = try Data\(contentsOf: fileURL\)/u, "iOS must reject oversized audio before Data(contentsOf:)");
 assert.match(androidApi, /MAX_AUDIO_UPLOAD_BYTES\s*=\s*25L \* 1024L \* 1024L/u, "Android must share the 25 MB upload boundary");
-assert.match(androidApi, /file\.length\(\)[\s\S]{0,300}MAX_AUDIO_UPLOAD_BYTES/u, "Android must reject oversized audio before streaming");
+assert.match(androidApi, /multipartAudioRequest\(String path, File file\)[^{]*\{\s*if \(file\.length\(\) > MAX_AUDIO_UPLOAD_BYTES\) \{\s*throw [^}]+\}[\s\S]*?new FileInputStream\(file\)/u, "Android must reject oversized audio before streaming");
 
 assert.doesNotMatch(androidApi + androidMain + androidAlarm, /"Failed:/u, "Android fallbacks must use the repository diagnostic format");
 assert.match(androidApi, /🔴 FALLBACK: Android API request failed - Reason:/u, "Android API errors must remain visible and retryable");

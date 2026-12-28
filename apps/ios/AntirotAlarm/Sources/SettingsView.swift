@@ -8,7 +8,11 @@ struct SettingsView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var screenTimeMessage = "Not requested"
     @State private var showDeveloperSettings = false
+    @State private var serverDraft = ""
+    @State private var tokenDraft = ""
+    @State private var connectionError: String?
     @State private var showFullError = false
+    @State private var isCopyingDiagnostics = false
     @State private var diagnosticsStatus = "Copies the last 3 exchanges and changed files."
     @State private var memorySnapshotCache: [String: String] = [:]
     @State private var diagnosticsPreview = ""
@@ -77,12 +81,19 @@ struct SettingsView: View {
                     ) {
                         Task {
                             let result = await ScreenTimeCenter.requestAuthorization()
+                            guard coach.isSessionActive else { return }
                             screenTimeMessage = result
-                            if !result.contains("authorized") && result != "Not requested" {
+                            if ScreenTimeCenter.isAuthorized(result) {
+                                await alarmCenter.registerDevice()
+                            } else if result != "Not requested" {
                                 alarmCenter.lastErrorDetails = result
                             }
                         }
                     }
+                }
+                if alarmCenter.lastErrorDetails != nil {
+                    Button("Show full error") { showFullError = true }
+                        .buttonStyle(AntirotGhostButtonStyle())
                 }
             }
             .padding(.vertical, 4)
@@ -137,6 +148,7 @@ struct SettingsView: View {
                 Button {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         showDeveloperSettings.toggle()
+                        resetConnectionDraft()
                     }
                 } label: {
                     HStack {
@@ -208,12 +220,13 @@ struct SettingsView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isCopyingDiagnostics)
 
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Server URL")
                                 .font(.caption)
                                 .foregroundStyle(.arTextMuted)
-                            TextField("https://api.antirot.org", text: $settings.serverURL)
+                            TextField("https://api.antirot.org", text: $serverDraft)
                                 .textContentType(.URL)
                                 .keyboardType(.URL)
                                 .textInputAutocapitalization(.never)
@@ -229,7 +242,7 @@ struct SettingsView: View {
                             Text("API Token")
                                 .font(.caption)
                                 .foregroundStyle(.arTextMuted)
-                            SecureField("API token", text: $settings.apiToken)
+                            SecureField("API token", text: $tokenDraft)
                                 .font(.subheadline)
                                 .foregroundStyle(.arTextPrimary)
                                 .padding(10)
@@ -237,6 +250,26 @@ struct SettingsView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.arBorder, lineWidth: 1))
                         }
+
+                        Text("Changing the server or token requires registration again. The current token won’t transfer to another server.")
+                            .font(.caption)
+                            .foregroundStyle(.arTextMuted)
+                        if let connectionError {
+                            Text(connectionError).foregroundStyle(.arDanger)
+                        }
+                        Button("Save connection") {
+                            do {
+                                try settings.applyConnection(server: serverDraft, token: tokenDraft)
+                                resetConnectionDraft()
+                                if !settings.registered {
+                                    alarmCenter.lastMessage = settings.statusMessage
+                                    alarmCenter.lastErrorDetails = nil
+                                }
+                            } catch {
+                                connectionError = error.localizedDescription
+                            }
+                        }
+                        .buttonStyle(AntirotGhostButtonStyle())
                     }
                     .padding(14)
                     .transition(.opacity.combined(with: .move(edge: .top)))
@@ -245,6 +278,8 @@ struct SettingsView: View {
             .overlay(alignment: .top) { Rectangle().fill(Color.arBorder).frame(height: 1) }
             .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
         }
+        .onChange(of: settings.serverURL) { resetDiagnostics() }
+        .onChange(of: settings.apiToken) { resetDiagnostics() }
         .alert("Full Error", isPresented: $showFullError) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -400,7 +435,7 @@ struct SettingsView: View {
     }
 
     private var screenTimeStatusColor: Color {
-        if screenTimeMessage.contains("authorized") {
+        if ScreenTimeCenter.isAuthorized(screenTimeMessage) {
             return .arSuccess
         } else if screenTimeMessage == "Not requested" {
             return .arWarning
@@ -410,7 +445,7 @@ struct SettingsView: View {
     }
 
     private var screenTimeStatusLabel: String {
-        if screenTimeMessage.contains("authorized") {
+        if ScreenTimeCenter.isAuthorized(screenTimeMessage) {
             return "Authorized"
         } else if screenTimeMessage == "Not requested" {
             return "Not requested"
@@ -426,19 +461,58 @@ struct SettingsView: View {
         alarmCenter.lastErrorDetails = nil
     }
 
+    private func resetConnectionDraft() {
+        serverDraft = showDeveloperSettings ? settings.serverURL : ""
+        tokenDraft = showDeveloperSettings ? settings.apiToken : ""
+        connectionError = nil
+    }
+
+    private func resetDiagnostics() {
+        resetConnectionDraft()
+        memorySnapshotCache = [:]
+        diagnosticsPreview = ""
+        showDiagnosticsPreview = false
+        diagnosticsStatus = "Copies the last 3 exchanges and changed files."
+    }
+
     private func copyDiagnostics() async {
+        guard !isCopyingDiagnostics, coach.isSessionActive else { return }
+        isCopyingDiagnostics = true
+        defer { isCopyingDiagnostics = false }
+        let sessionClient = client
+        let deviceId = settings.deviceId
+        @MainActor func isCurrent() -> Bool {
+            coach.isSessionActive && settings.deviceId == deviceId
+                && settings.baseURL == sessionClient.baseURL && settings.apiToken == sessionClient.apiToken
+        }
         diagnosticsStatus = "Loading markdown snapshots..."
         let now = Date()
         let events = DiagnosticsReporter.reportEvents(from: coach.diagnosticEvents, now: now)
-        let snapshots = await loadDiagnosticMemorySnapshots()
-        guard coach.isSessionActive else { return }
+        var snapshots: [DiagnosticMemorySnapshot] = []
+        for key in DiagnosticsReporter.memoryKeys {
+            let previous = memorySnapshotCache[key]
+            do {
+                let response = try await sessionClient.fetchMemory(key: key)
+                snapshots.append(DiagnosticMemorySnapshot(
+                    key: key, previous: previous, content: response.content, error: nil
+                ))
+            } catch {
+                snapshots.append(DiagnosticMemorySnapshot(
+                    key: key, previous: previous, content: nil, error: error.localizedDescription
+                ))
+            }
+            guard isCurrent() else { return }
+        }
+        for snapshot in snapshots {
+            if let content = snapshot.content { memorySnapshotCache[snapshot.key] = content }
+        }
         let reportMarkdown = DiagnosticsReporter.buildMarkdown(
             messages: coach.messages,
             events: events,
             memorySnapshots: snapshots,
             runtimeState: coach.runtimeState,
             statusText: coach.statusText,
-            deviceId: settings.deviceId,
+            deviceId: deviceId,
             now: now
         )
 
@@ -449,14 +523,15 @@ struct SettingsView: View {
 
         let windowStart = events.map(\.at).min() ?? now.addingTimeInterval(-30 * 60)
         do {
-            let response = try await client.createReport(CreateReportRequest(
-                deviceId: settings.deviceId,
+            let response = try await sessionClient.createReport(CreateReportRequest(
+                deviceId: deviceId,
                 title: "iOS diagnostics report",
                 windowStart: windowStart,
                 windowEnd: now,
                 reportMarkdown: reportMarkdown,
                 events: events
             ))
+            guard isCurrent() else { return }
             diagnosticsStatus = "Copied and saved: \(String(response.reportId.prefix(8)))"
             coach.recordDiagnosticEvent(
                 kind: "diagnostics.saved",
@@ -464,6 +539,7 @@ struct SettingsView: View {
                 detail: response.reportId
             )
         } catch {
+            guard isCurrent() else { return }
             diagnosticsStatus = "Copied. Save failed."
             coach.recordDiagnosticEvent(
                 kind: "diagnostics.save_failed",
@@ -471,34 +547,6 @@ struct SettingsView: View {
                 detail: error.localizedDescription
             )
         }
-    }
-
-    private func loadDiagnosticMemorySnapshots() async -> [DiagnosticMemorySnapshot] {
-        var rows: [DiagnosticMemorySnapshot] = []
-
-        for key in DiagnosticsReporter.memoryKeys {
-            guard coach.isSessionActive else { break }
-            let previous = memorySnapshotCache[key]
-            do {
-                let response = try await client.fetchMemory(key: key)
-                rows.append(DiagnosticMemorySnapshot(
-                    key: key,
-                    previous: previous,
-                    content: response.content,
-                    error: nil
-                ))
-                memorySnapshotCache[key] = response.content
-            } catch {
-                rows.append(DiagnosticMemorySnapshot(
-                    key: key,
-                    previous: previous,
-                    content: nil,
-                    error: error.localizedDescription
-                ))
-            }
-        }
-
-        return rows
     }
 }
 
@@ -509,4 +557,5 @@ struct SettingsView: View {
         .environmentObject(SettingsStore())
         .environmentObject(AlarmCenter())
         .environmentObject(CoachViewModel())
+        .environmentObject(TaskCompletionAction())
 }

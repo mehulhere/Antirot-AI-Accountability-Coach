@@ -87,8 +87,8 @@ impl Config {
             parse_cors_allowed_origins(env::var("ANTIROT_CORS_ALLOWED_ORIGINS").ok().as_deref())?;
         let google_allowed_client_ids = google_allowed_client_ids();
         let apns = apns_config();
-        let memory_embeddings = memory_embedding_config();
-        let speech = speech_config();
+        let memory_embeddings = memory_embedding_config(|key| env::var(key));
+        let speech = speech_config(|key| env::var(key));
         let chat_concurrency_limit =
             bounded_usize_env("ANTIROT_CHAT_CONCURRENCY_LIMIT", 12, 1, 64)?;
         let speech_concurrency_limit =
@@ -205,41 +205,43 @@ fn parse_cors_allowed_origins(raw: Option<&str>) -> Result<Vec<String>> {
     Ok(origins)
 }
 
-fn speech_config() -> SpeechConfig {
+fn speech_config(get: impl Fn(&str) -> Result<String, env::VarError>) -> SpeechConfig {
     SpeechConfig {
-        smallest_stt_url: env::var("SMALLEST_STT_URL")
+        smallest_stt_url: get("SMALLEST_STT_URL")
             .unwrap_or_else(|_| "https://api.smallest.ai/waves/v1/stt/".to_string()),
-        smallest_api_key: env::var("SMALLEST_API_KEY")
+        smallest_api_key: get("SMALLEST_API_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty()),
-        inworld_base_url: env::var("INWORLD_BASE_URL")
+        inworld_base_url: get("INWORLD_BASE_URL")
             .unwrap_or_else(|_| "https://api.inworld.ai".to_string()),
-        inworld_api_key: env::var("INWORLD_API_KEY")
+        inworld_api_key: get("INWORLD_API_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty()),
-        inworld_tts_model: env::var("INWORLD_TTS_MODEL")
+        inworld_tts_model: get("INWORLD_TTS_MODEL")
             .unwrap_or_else(|_| "inworld-tts-1.5-mini".to_string()),
-        inworld_tts_voice_id: env::var("INWORLD_TTS_VOICE_ID")
+        inworld_tts_voice_id: get("INWORLD_TTS_VOICE_ID")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .or_else(|| Some("Dennis".to_string())),
     }
 }
 
-fn memory_embedding_config() -> MemoryEmbeddingConfig {
+fn memory_embedding_config(
+    get: impl Fn(&str) -> Result<String, env::VarError>,
+) -> MemoryEmbeddingConfig {
     MemoryEmbeddingConfig {
         provider: "gemini".to_string(),
-        model: env::var("ANTIROT_MEMORY_EMBEDDING_MODEL")
+        model: get("ANTIROT_MEMORY_EMBEDDING_MODEL")
             .unwrap_or_else(|_| "gemini-embedding-001".to_string()),
         fallback_provider: "voyage".to_string(),
-        fallback_model: env::var("ANTIROT_MEMORY_EMBEDDING_FALLBACK_MODEL")
+        fallback_model: get("ANTIROT_MEMORY_EMBEDDING_FALLBACK_MODEL")
             .unwrap_or_else(|_| "voyage-4-large".to_string()),
-        gemini_api_key: env::var("ANTIROT_MEMORY_GEMINI_API_KEY")
-            .or_else(|_| env::var("GEMINI_API_KEY"))
+        gemini_api_key: get("ANTIROT_MEMORY_GEMINI_API_KEY")
+            .or_else(|_| get("GEMINI_API_KEY"))
             .ok()
             .filter(|value| !value.trim().is_empty()),
-        voyage_api_key: env::var("ANTIROT_MEMORY_VOYAGE_API_KEY")
-            .or_else(|_| env::var("VOYAGE_API_KEY"))
+        voyage_api_key: get("ANTIROT_MEMORY_VOYAGE_API_KEY")
+            .or_else(|_| get("VOYAGE_API_KEY"))
             .ok()
             .filter(|value| !value.trim().is_empty()),
     }
@@ -338,14 +340,7 @@ mod tests {
 
     #[test]
     fn memory_embeddings_use_gemini_with_voyage_fallback() {
-        env::remove_var("ANTIROT_MEMORY_EMBEDDING_MODEL");
-        env::remove_var("ANTIROT_MEMORY_EMBEDDING_FALLBACK_MODEL");
-        env::remove_var("ANTIROT_MEMORY_GEMINI_API_KEY");
-        env::remove_var("ANTIROT_MEMORY_VOYAGE_API_KEY");
-        env::remove_var("GEMINI_API_KEY");
-        env::remove_var("VOYAGE_API_KEY");
-
-        let config = memory_embedding_config();
+        let config = memory_embedding_config(|_| Err(env::VarError::NotPresent));
         assert_eq!(config.provider, "gemini");
         assert_eq!(config.model, "gemini-embedding-001");
         assert_eq!(config.fallback_provider, "voyage");
@@ -356,14 +351,7 @@ mod tests {
 
     #[test]
     fn speech_config_uses_smallest_and_inworld_defaults() {
-        env::remove_var("SMALLEST_STT_URL");
-        env::remove_var("SMALLEST_API_KEY");
-        env::remove_var("INWORLD_BASE_URL");
-        env::remove_var("INWORLD_API_KEY");
-        env::remove_var("INWORLD_TTS_MODEL");
-        env::remove_var("INWORLD_TTS_VOICE_ID");
-
-        let config = speech_config();
+        let config = speech_config(|_| Err(env::VarError::NotPresent));
         assert_eq!(
             config.smallest_stt_url,
             "https://api.smallest.ai/waves/v1/stt/"

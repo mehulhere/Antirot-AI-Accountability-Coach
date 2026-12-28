@@ -8,8 +8,14 @@ import { ensureLocalPostgres, isLocalHost } from "./local-postgres.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mode = process.argv[2] ?? "dev";
+if (mode !== "dev" && mode !== "build") throw new Error("Expected dev or build");
 const frontendDir = path.join(repoRoot, "apps", "frontend");
-const backendUrl = process.env.NEXT_PUBLIC_ANTIROT_BACKEND_URL || "https://api.antirot.org";
+const environment = mode === "dev" ? "development" : "production";
+const backendUrl = process.env.NEXT_PUBLIC_ANTIROT_BACKEND_URL
+    ?? [`.env.${environment}.local`, ".env.local", `.env.${environment}`, ".env"]
+        .map((file) => readDotEnv(path.join(frontendDir, file)).NEXT_PUBLIC_ANTIROT_BACKEND_URL)
+        .find((value) => value !== undefined)
+    ?? "https://api.antirot.org";
 const port = process.env.PORT || "3000";
 
 function readDotEnv(filePath) {
@@ -69,7 +75,6 @@ const googleWebClientId =
 
 const nextEnv = {
     ...process.env,
-    NEXT_PUBLIC_ANTIROT_BACKEND_URL: backendUrl,
     NEXT_PUBLIC_GOOGLE_WEB_CLIENT_ID: googleWebClientId
 };
 console.log(`Antirot Lab backend: ${backendUrl}`);

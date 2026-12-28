@@ -8,10 +8,14 @@ protocol SecureTokenStoring: Sendable {
 }
 
 struct SecureTokenStore: SecureTokenStoring {
+    // Direct credential readers must also respect a local logout if Keychain is unavailable.
+    static let inactiveKey = "antirot:inactiveDeviceToken"
+
     private let service = "org.antirot.ios.authentication"
     private let account = "device-token"
 
     func load() throws -> String {
+        guard !UserDefaults.standard.bool(forKey: Self.inactiveKey) else { return "" }
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne

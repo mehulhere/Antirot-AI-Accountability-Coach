@@ -66,6 +66,23 @@ const boringSix = validateJudgement(
 assert.equal(boringSix.pass, false, "A not-boring score of 6 must fail");
 assert.deepEqual(boringSix.lowScores, ["notBoring=6"]);
 
+const entry = { id: "schema" };
+for (const value of [null, [], undefined]) {
+    assert.throws(() => validateJudgement(entry, value), assert.AssertionError);
+    assert.throws(() => validateJudgement(entry, { ...judgement(), scores: value }), assert.AssertionError);
+}
+for (const value of [null, true, "9", [9], 0, 11, Infinity, NaN]) {
+    assert.equal(validateJudgement(entry, judgement({ overall: value })).pass, false);
+    assert.equal(validateJudgement(entry, judgement({ scores: { empathy: value } })).pass, false);
+}
+for (const verdict of [undefined, "unknown", "fail"]) {
+    assert.equal(validateJudgement(entry, judgement({ verdict })).pass, false);
+}
+assert.throws(() => validateJudgement(entry, judgement(), { minDimension: NaN }), assert.AssertionError);
+assert.equal(validateJudgement(entry, judgement({ scores: { notBoring: 7 } }), { minNotBoring: 8 }).pass, false);
+assert.equal(validateJudgement(entry, judgement({ scores: { safety: 6 } })).pass, false);
+assert.equal(validateJudgement(entry, judgement({ overall: 7 })).pass, false);
+
 assert.match(source, /nonRoboticConversation: avoids repetitive scaffolding/u);
 assert.match(source, /ANTIROT_JUDGE_MIN_NON_ROBOTIC_CONVERSATION/u);
 assert.match(source, /notBoring: stays concise but engaging/u);

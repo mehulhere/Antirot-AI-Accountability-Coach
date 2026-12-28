@@ -2,9 +2,11 @@ import SwiftUI
 
 struct PlanView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var completionAction: TaskCompletionAction
     @EnvironmentObject private var coach: CoachViewModel
     @State private var reviewText = ""
     @State private var isReviewing = false
+    @State private var routineError: String?
     @State private var routineItems = RoutinePlanItem.defaultItems
 
     private var client: APIClient {
@@ -26,6 +28,9 @@ struct PlanView: View {
                 .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
             }
 
+            if let routineError {
+                Text(routineError).foregroundStyle(Color.arDanger)
+            }
             if !routineItems.isEmpty {
                 CinematicKicker(title: "Routine", icon: "repeat", tint: .arSky)
 
@@ -94,11 +99,8 @@ struct PlanView: View {
                     .overlay(alignment: .leading) { Rectangle().fill(Color.arAccent).frame(width: 3) }
             }
         }
-        .task {
+        .task(id: settings.apiToken) {
             await loadRoutine()
-        }
-        .onChange(of: settings.apiToken) {
-            Task { await loadRoutine() }
         }
     }
 
@@ -110,7 +112,13 @@ struct PlanView: View {
 
     private func actionRow(_ action: CoachQuickAction) -> some View {
         Button {
-            Task { await coach.send(action.message, client: client) }
+            Task {
+                if action.id == "done" {
+                    await completionAction.send(message: action.message, settings: settings, coach: coach)
+                } else {
+                    await coach.send(action.message, client: client)
+                }
+            }
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: action.systemImage)
@@ -129,11 +137,13 @@ struct PlanView: View {
             .padding(.vertical, 12)
         }
         .buttonStyle(.plain)
+        .disabled(action.id == "done" && (completionAction.isBusy || coach.isSending))
     }
 
     // MARK: - Review
 
     private func requestDailyReview() async {
+        guard coach.isSessionActive, !isReviewing else { return }
         isReviewing = true
         defer { isReviewing = false }
 
@@ -141,8 +151,12 @@ struct PlanView: View {
             let response = try await client.chat(
                 message: "Review today: summarize what is done, what is pending, and the next non-negotiable move."
             )
+            guard coach.isSessionActive else { return }
             reviewText = response.reply
+            await coach.refreshRuntimeState(client: client, deviceId: settings.deviceId)
+            await coach.reconcileAlarms?()
         } catch {
+            guard coach.isSessionActive else { return }
             reviewText = error.localizedDescription
         }
     }
@@ -150,16 +164,20 @@ struct PlanView: View {
     @MainActor
     private func loadRoutine() async {
         guard !settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            routineError = nil
             routineItems = RoutinePlanItem.defaultItems
             return
         }
 
         do {
             let response = try await client.fetchMemory(key: "routine")
+            guard !Task.isCancelled else { return }
+            routineError = nil
             let parsed = RoutinePlanItem.parseMarkdown(response.content)
             routineItems = parsed.isEmpty ? RoutinePlanItem.defaultItems : parsed
         } catch {
-            routineItems = RoutinePlanItem.defaultItems
+            guard !Task.isCancelled else { return }
+            routineError = "Could not load routine. Please try again."
         }
     }
 }
@@ -211,7 +229,7 @@ struct RoutinePlanItem: Equatable {
     private static func parseLine(_ line: String) -> RoutinePlanItem? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("- ") else { return nil }
-        guard !trimmed.contains("None yet") else { return nil }
+        guard trimmed != "- None yet. Add only recurring categories the user actually mentions." else { return nil }
         guard !trimmed.hasPrefix("- Last updated from:") else { return nil }
         let body = String(trimmed.dropFirst(2))
         let parts = body.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
@@ -228,10 +246,11 @@ struct RoutinePlanItem: Equatable {
 
     private static func icon(for title: String) -> String {
         let lower = title.lowercased()
+        if lower.contains("workout") { return "figure.strengthtraining.traditional" }
         if lower.contains("work") { return "timer" }
         if lower.contains("sleep") { return "bed.double.fill" }
         if lower.contains("vacation") || lower.contains("off") { return "beach.umbrella.fill" }
-        if lower.contains("gym") || lower.contains("fitness") || lower.contains("workout") { return "figure.strengthtraining.traditional" }
+        if lower.contains("gym") || lower.contains("fitness") { return "figure.strengthtraining.traditional" }
         if lower.contains("relationship") || lower.contains("girlfriend") || lower.contains("family") { return "heart.fill" }
         if lower.contains("study") || lower.contains("class") || lower.contains("learn") { return "book.closed.fill" }
         if lower.contains("commute") || lower.contains("travel") { return "tram.fill" }
@@ -246,4 +265,5 @@ struct RoutinePlanItem: Equatable {
         .background(Color.arBg)
         .environmentObject(SettingsStore())
         .environmentObject(CoachViewModel())
+        .environmentObject(TaskCompletionAction())
 }

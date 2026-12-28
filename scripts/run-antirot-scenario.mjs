@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -10,7 +11,8 @@ import {
     readDotEnv,
     repoRoot,
     resetFixture,
-    snapshot
+    snapshot,
+    writeCheckpoint
 } from "./backend-userflow-test-lib.mjs";
 
 const defaultBaseUrl = "https://api.antirot.org";
@@ -24,6 +26,8 @@ const memoryKeys = [
     "shortterm",
     "behavior",
     "tasks",
+    "work",
+    "coach_todo",
     "routine",
     "sleep",
     "achievements",
@@ -40,7 +44,7 @@ function parseArgs(argv) {
         message: "",
         list: false,
         listRuns: false,
-        fresh: true,
+        fresh: false,
         copyReport: true,
         saveReport: true
     };
@@ -48,12 +52,11 @@ function parseArgs(argv) {
     for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index];
         if (arg === "--base-url") {
-            args.baseUrl = requiredValue(argv, index += 1, arg).replace(/\/+$/u, "");
+            args.baseUrl = requiredValue(argv, index += 1, arg);
         } else if (arg === "--runs-dir") {
             args.runsDir = path.resolve(requiredValue(argv, index += 1, arg));
         } else if (arg === "--continue") {
             args.continueRun = requiredValue(argv, index += 1, arg);
-            args.fresh = false;
         } else if (arg === "--report") {
             args.reportRun = requiredValue(argv, index += 1, arg);
         } else if (arg === "--message") {
@@ -76,6 +79,11 @@ function parseArgs(argv) {
             throw new Error(`Unexpected argument: ${arg}`);
         }
     }
+    if ([args.fresh, args.continueRun, args.reportRun].filter(Boolean).length > 1) {
+        throw new Error("--fresh, --continue and --report are mutually exclusive");
+    }
+    args.baseUrl = args.baseUrl.replace(/\/+$/u, "");
+    if (args.message) validateMessage(args.message);
     return args;
 }
 
@@ -113,9 +121,20 @@ function listRuns(runsDir) {
         return;
     }
     for (const file of files) {
-        const run = JSON.parse(fs.readFileSync(path.join(runsDir, file), "utf8"));
-        console.log(`${run.id} - ${run.name} - ${run.updatedAt}`);
+        try {
+            const run = JSON.parse(fs.readFileSync(path.join(runsDir, file), "utf8"));
+            console.log(`${run.id} - ${run.name} - ${run.updatedAt}`);
+        } catch {
+            console.warn("Skipping unreadable run", file);
+        }
     }
+}
+
+function validateMessage(message) {
+    if (typeof message !== "string" || !message.trim() || [...message].length > 12_000) {
+        throw new Error("Each message must be a nonempty string of at most 12000 characters");
+    }
+    return message;
 }
 
 function readScenario(filePath) {
@@ -131,7 +150,7 @@ function readScenario(filePath) {
     return {
         name: parsed.name || path.basename(filePath, ".md"),
         description: parsed.description || "",
-        messages: parsed.messages.map(String),
+        messages: parsed.messages.map(validateMessage),
         checks: Array.isArray(parsed.checks) ? parsed.checks : []
     };
 }
@@ -194,7 +213,11 @@ function loadRun(runsDir, runId) {
     if (!fs.existsSync(paths.json)) {
         throw new Error(`Run not found: ${runId}. Expected ${paths.json}`);
     }
-    return JSON.parse(fs.readFileSync(paths.json, "utf8"));
+    const run = JSON.parse(fs.readFileSync(paths.json, "utf8"));
+    if (run.id !== runId) throw new Error("Run ID does not match selected checkpoint");
+    run.runsDir = runsDir;
+    run.baseUrl = run.baseUrl.replace(/\/+$/u, "");
+    return run;
 }
 
 async function loadMemory(baseUrl, token) {
@@ -238,7 +261,7 @@ async function loadDiagnostics(baseUrl, userId, adminToken) {
     try {
         const body = await api(
             baseUrl,
-            `/v1/admin/context?userId=${encodeURIComponent(userId)}&provider=gemini&model=gemini-3.5-flash`,
+            `/v1/admin/context?userId=${encodeURIComponent(userId)}&provider=vertex&model=google%2Fgemini-3.5-flash`,
             { headers: authHeaders(adminToken) }
         );
         return body;
@@ -254,12 +277,12 @@ function compactSnapshot(value) {
     };
 }
 
-async function sendChat(baseUrl, token, message) {
+async function sendChat(baseUrl, token, message, requestId) {
     const startedAt = Date.now();
     const body = await api(baseUrl, "/v1/chat", {
         method: "POST",
         headers: authHeaders(token),
-        body: JSON.stringify({ requestId: crypto.randomUUID(), message })
+        body: JSON.stringify({ requestId, message })
     });
     return {
         reply: body.reply,
@@ -274,17 +297,18 @@ function applyChecks(checks, turns) {
             return { ...check, ok: false, detail: "turn not found" };
         }
         const target = check.target === "state" ? JSON.stringify(turn.snapshot) : turn.reply;
-        if (check.notContains) {
-            const ok = !target.toLowerCase().includes(String(check.notContains).toLowerCase());
-            return { ...check, ok, detail: ok ? "absent" : "unexpected text present" };
+        const details = [];
+        if (check.notContains && target.toLowerCase().includes(String(check.notContains).toLowerCase())) {
+            details.push("unexpected text present");
         }
-        if (check.contains) {
-            const ok = target.toLowerCase().includes(String(check.contains).toLowerCase());
-            return { ...check, ok, detail: ok ? "present" : "missing text" };
+        if (check.contains && !target.toLowerCase().includes(String(check.contains).toLowerCase())) {
+            details.push("missing text");
         }
-        if (check.state) {
-            const ok = turn.snapshot?.runtimeState?.state === check.state;
-            return { ...check, ok, detail: turn.snapshot?.runtimeState?.state || "none" };
+        if (check.state && turn.snapshot?.runtimeState?.state !== check.state) {
+            details.push("state was " + (turn.snapshot?.runtimeState?.state || "none"));
+        }
+        if (check.contains || check.notContains || check.state) {
+            return { ...check, ok: !details.length, detail: details.join(", ") || "matched" };
         }
         return { ...check, ok: false, detail: "unknown check" };
     });
@@ -293,7 +317,7 @@ function applyChecks(checks, turns) {
 function writeRunFiles(run) {
     fs.mkdirSync(run.runsDir, { recursive: true });
     const paths = runPaths(run.runsDir, run.id);
-    fs.writeFileSync(paths.json, `${JSON.stringify(run, null, 2)}\n`);
+    writeCheckpoint(paths.json, run);
     fs.writeFileSync(paths.markdown, `${renderRunMarkdown(run)}\n`);
     return paths;
 }
@@ -302,10 +326,12 @@ function renderRunMarkdown(run) {
     const checkLines = run.checkResults?.length
         ? run.checkResults.map((check) => `- ${check.ok ? "PASS" : "FAIL"} turn ${check.turn}: ${check.description || JSON.stringify(check)} (${check.detail})`).join("\n")
         : "No checks configured.";
+    const quote = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+    const options = "--base-url " + quote(run.baseUrl) + " --runs-dir " + quote(run.runsDir);
     const commands = [
         "```bash",
-        `npm run scenario -- --continue ${run.id} --message "Your next message here"`,
-        `npm run scenario -- --report ${run.id}`,
+        `npm run scenario -- ${options} --continue ${run.id} --message "Your next message here"`,
+        `npm run scenario -- ${options} --report ${run.id}`,
         "```"
     ].join("\n");
     const turnLines = run.turns.map((turn, index) => [
@@ -349,7 +375,7 @@ function renderRunMarkdown(run) {
 function renderReportMarkdown(run) {
     const memoryDiff = summarizeMemoryDiff(run.initialMemory || [], run.latestMemory || []);
     const memoryLines = memoryDiff.length
-        ? memoryDiff.map((row) => `- ${row.key}.md: ${row.summary}`).join("\n")
+        ? memoryDiff.map((row) => `- ${row.key}.${row.key === "coach_todo" ? "txt" : "md"}: ${row.summary}`).join("\n")
         : "No observed memory file changes.";
     const eventLines = run.turns.map((turn, index) => [
         `### ${index + 1}. chat.turn @ ${turn.at}`,
@@ -453,8 +479,18 @@ async function createFreshRun(args, scenario, adminToken) {
 }
 
 async function runMessages(args, run, messages, adminToken) {
+    const checkpoint = runPaths(args.runsDir, run.id).json;
+    if (run.pending && run.pending.message !== messages[0]) {
+        throw new Error("Retry the pending message before sending another turn.");
+    }
     for (const message of messages) {
-        const sent = await sendChat(run.baseUrl, run.deviceToken, message);
+        run.pending ??= { message, requestId: crypto.randomUUID() };
+        writeCheckpoint(checkpoint, run);
+        if (!run.pending.sent) {
+            run.pending.sent = await sendChat(run.baseUrl, run.deviceToken, message, run.pending.requestId);
+            writeCheckpoint(checkpoint, run);
+        }
+        const sent = run.pending.sent;
         const state = await snapshot(run.baseUrl, run.userId, run.deviceId, adminToken);
         run.turns.push({
             at: nowIso(),
@@ -463,13 +499,17 @@ async function runMessages(args, run, messages, adminToken) {
             latencyMs: sent.latencyMs,
             snapshot: compactSnapshot(state)
         });
+        delete run.pending;
+        run.updatedAt = nowIso();
+        run.checkResults = applyChecks(run.checks || [], run.turns);
+        writeCheckpoint(checkpoint, run);
         console.log(`\nUSER: ${message}`);
         console.log(`ASSISTANT (${sent.latencyMs}ms): ${sent.reply}`);
         console.log(`STATE: ${state.runtimeState?.state || "unknown"}`);
     }
     run.updatedAt = nowIso();
-    run.latestMemory = await loadMemory(run.baseUrl, run.deviceToken);
     run.diagnostics = await loadDiagnostics(run.baseUrl, run.userId, adminToken);
+    run.latestMemory = await loadMemory(run.baseUrl, run.deviceToken);
     run.checkResults = applyChecks(run.checks || [], run.turns);
     const paths = writeRunFiles(run);
     console.log(`\nRun saved: ${paths.markdown}`);
@@ -501,11 +541,12 @@ async function main() {
 
     if (args.reportRun) {
         const run = saved;
-        run.latestMemory = await loadMemory(run.baseUrl, run.deviceToken);
         run.diagnostics = await loadDiagnostics(run.baseUrl, run.userId, adminToken);
+        run.latestMemory = await loadMemory(run.baseUrl, run.deviceToken);
         run.checkResults = applyChecks(run.checks || [], run.turns);
+        run.updatedAt = nowIso();
         const reportMarkdown = renderReportMarkdown(run);
-        const paths = runPaths(args.runsDir, run.id);
+        const paths = writeRunFiles(run);
         fs.writeFileSync(paths.report, `${reportMarkdown}\n`);
         if (args.saveReport) {
             const reportId = await saveReportToBackend(run, reportMarkdown);
@@ -538,7 +579,11 @@ async function main() {
     await runMessages(args, run, messages, adminToken);
 }
 
-main().catch((error) => {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exitCode = 1;
-});
+export { applyChecks, loadRun, parseArgs, runMessages, validateMessage };
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    main().catch((error) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+    });
+}

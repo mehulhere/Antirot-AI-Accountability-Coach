@@ -30,7 +30,7 @@
     /* Text */
     --text: #F5F5F5;
     --text-secondary: #8E8E93;
-    --text-muted: #48484A;
+    --text-muted: #89898E;
 
     /* Borders */
     --border: rgba(255, 255, 255, 0.06);
@@ -73,7 +73,7 @@ body {
 
 .lab-shell {
     display: grid;
-    grid-template-columns: 1fr 400px;
+    grid-template-columns: minmax(0, 1fr) 400px;
     height: 100dvh;
     overflow: hidden;
 }
@@ -96,6 +96,7 @@ body {
 /* ── Chat Panel (Left) ─────────────────────────────────────────── */
 
 .chat-panel {
+    min-width: 0;
     display: flex;
     flex-direction: column;
     height: 100dvh;
@@ -195,6 +196,10 @@ body {
     line-height: 1.6;
     word-wrap: break-word;
     position: relative;
+}
+
+.message p {
+    white-space: pre-wrap;
 }
 
 .message.user {
@@ -325,6 +330,7 @@ body {
 }
 
 .composer-input {
+    min-width: 0;
     flex: 1;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -382,6 +388,7 @@ body {
 /* ── Name Modal ────────────────────────────────────────────────── */
 
 .name-modal-backdrop {
+    overflow-y: auto;
     position: fixed;
     inset: 0;
     background: var(--overlay);
@@ -393,6 +400,8 @@ body {
 }
 
 .name-modal {
+    max-height: 100%;
+    overflow-y: auto;
     background: var(--surface);
     border-radius: var(--radius-lg);
     padding: 32px;
@@ -576,6 +585,8 @@ body {
 .alarm-dot.loud, .alarm-dot.urgent { background: var(--danger); }
 
 .alarm-title {
+    min-width: 0;
+    overflow-wrap: anywhere;
     flex: 1;
     color: var(--text);
 }
@@ -782,6 +793,11 @@ body {
     background: var(--surface);
     border-radius: 11px;
     transition: background 0.2s;
+}
+
+.toggle-switch input:focus-visible + .toggle-track {
+    outline: 2px solid var(--text);
+    outline-offset: 3px;
 }
 
 .toggle-switch input:checked + .toggle-track {

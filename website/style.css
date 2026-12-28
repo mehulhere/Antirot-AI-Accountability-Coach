@@ -1524,6 +1524,8 @@ button, input, textarea { font-family: inherit; font-size: inherit; }
     }
 }
 
+#ios-install { scroll-margin-top: 80px; }
+
 /* Mobile */
 @media (max-width: 768px) {
     .container { padding: 0 16px; }
@@ -1531,12 +1533,15 @@ button, input, textarea { font-family: inherit; font-size: inherit; }
     .nav-links,
     .btn-nav { display: none; }
     .nav-hamburger { display: flex; }
+    .btn-nav.login-home { display: inline-flex; }
 
     .nav-links.open {
         display: flex;
         flex-direction: column;
         position: fixed;
         top: 56px;
+        max-height: calc(100dvh - 56px);
+        overflow-y: auto;
         left: 0; right: 0;
         background: var(--bg-surface);
         border-bottom: 1px solid var(--border);

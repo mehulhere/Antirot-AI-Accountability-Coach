@@ -5,7 +5,6 @@ import Foundation
 final class VoiceRecorder: NSObject, ObservableObject {
     private enum Vad {
         static let minimumClipDuration: TimeInterval = 10
-        static let preferredClipDuration: TimeInterval = 30
         static let hardClipDuration: TimeInterval = 60
         static let settledSilenceDuration: TimeInterval = 1.5
         static let gentleVoicePower: Float = -46
@@ -16,6 +15,7 @@ final class VoiceRecorder: NSObject, ObservableObject {
     @Published var lastError: String?
 
     private var sessionFiles: Set<URL> = []
+    private var isStarting = false
     private var isDiscarded = false
     private var recorder: AVAudioRecorder?
     private var currentURL: URL?
@@ -25,6 +25,9 @@ final class VoiceRecorder: NSObject, ObservableObject {
     private var onSegmentReady: ((URL) -> Void)?
 
     func start(onSegmentReady: ((URL) -> Void)? = nil) async {
+        guard !isStarting, !isRecording, !isDiscarded else { return }
+        isStarting = true
+        defer { isStarting = false }
         lastError = nil
         let permitted = await requestMicrophonePermission()
         guard !isDiscarded else { return }
@@ -57,7 +60,7 @@ final class VoiceRecorder: NSObject, ObservableObject {
             self.recorder = recorder
             self.currentURL = url
             self.startedAt = start
-            self.lastVoiceAt = start
+            self.lastVoiceAt = nil
             self.onSegmentReady = onSegmentReady
             self.isRecording = true
             startGentleVadTimer()
@@ -126,16 +129,16 @@ final class VoiceRecorder: NSObject, ObservableObject {
             return
         }
 
-        let silenceDuration = now.timeIntervalSince(lastVoiceAt ?? startedAt)
-        let hasEnoughAudio = elapsed >= Vad.minimumClipDuration
-        let hasSettledSilence = silenceDuration >= Vad.settledSilenceDuration
-        let shouldPreferFlush = elapsed >= Vad.preferredClipDuration && hasSettledSilence
-        let shouldMinimumFlush = hasEnoughAudio && hasSettledSilence
-        if shouldPreferFlush || shouldMinimumFlush {
-            finishSegment()
-        } else if elapsed >= Vad.minimumClipDuration + Vad.fallbackSpeechWindow && lastVoiceAt == startedAt {
+        if Self.shouldFinishQuietClip(elapsed: elapsed, silenceAfterVoice: lastVoiceAt.map { now.timeIntervalSince($0) }) {
             finishSegment()
         }
+    }
+
+    static func shouldFinishQuietClip(elapsed: TimeInterval, silenceAfterVoice: TimeInterval?) -> Bool {
+        guard let silenceAfterVoice else {
+            return elapsed >= Vad.minimumClipDuration + Vad.fallbackSpeechWindow
+        }
+        return elapsed >= Vad.minimumClipDuration && silenceAfterVoice >= Vad.settledSilenceDuration
     }
 
     private func finishSegment() {

@@ -1,3 +1,5 @@
+/* global AbortSignal */
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -7,6 +9,35 @@ import { ensureLocalPostgres } from "./local-postgres.mjs";
 export const repoRoot = path.resolve(import.meta.dirname, "..");
 export const defaultAdminToken = "test-admin-token";
 
+export const activeCaseIds = [
+    1, 2, 3, 4, 5,
+    6, 7, 8, 9, 10,
+    14, 16, 17, 18, 19, 20, 22, 23,
+    24, 25, 26, 27, 28,
+    29, 30, 31, 32, 33
+];
+export function validTranscript(entries, ids) {
+    const text = (value) => typeof value === "string" && value.trim().length > 0;
+    return Array.isArray(entries) && entries.length === ids.length && ids.every((id, index) => {
+        const entry = entries[index];
+        return entry?.id === "LLM-" + String(id).padStart(2, "0")
+            && text(entry.label) && text(entry.reply)
+            && Array.isArray(entry.messages) && entry.messages.length > 0 && entry.messages.every(text);
+    });
+}
+
+export function writeCheckpoint(file, value) {
+    const data = JSON.stringify(value, null, 2);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temporary = file + "." + randomUUID() + ".tmp";
+    try {
+        fs.writeFileSync(temporary, data + "\n", { mode: 0o600 });
+        fs.renameSync(temporary, file);
+    } finally {
+        fs.rmSync(temporary, { force: true });
+    }
+}
+
 export function readDotEnv() {
     const envPath = path.join(repoRoot, ".env");
     if (!fs.existsSync(envPath)) {
@@ -15,7 +46,7 @@ export function readDotEnv() {
 
     const result = {};
     const content = fs.readFileSync(envPath, "utf8");
-    const regex = /^\s*([A-Za-z0-9_]+)\s*=\s*(?:'([^']*)'|"([^"]*)"|([^#\r\n]*))/gmu;
+    const regex = /^[ \t]*([A-Za-z0-9_]+)[ \t]*=[ \t]*(?:'([^']*)'|"([^"]*)"|([^#\r\n]*))/gmu;
     let match;
     while ((match = regex.exec(content)) !== null) {
         const key = match[1];
@@ -27,23 +58,10 @@ export function readDotEnv() {
 
 export function resolveTailoredLlmConfig(extraEnv = {}) {
     const dotEnv = readDotEnv();
-    const hasVertexCredentials = Boolean(
-        extraEnv.GOOGLE_CLOUD_CREDENTIALS
-        || dotEnv.GOOGLE_CLOUD_CREDENTIALS
-        || process.env.GOOGLE_CLOUD_CREDENTIALS
-    );
-    const tailoredProvider = hasVertexCredentials
-        ? "vertex"
-        : extraEnv.ANTIROT_TAILORED_LLM_PROVIDER
-        || dotEnv.ANTIROT_TAILORED_LLM_PROVIDER
-        || process.env.ANTIROT_TAILORED_LLM_PROVIDER
-        || "gemini";
-    const tailoredModel = tailoredProvider === "vertex"
-        ? "google/gemini-3.5-flash"
-        : extraEnv.ANTIROT_TAILORED_LLM_MODEL
-        || dotEnv.ANTIROT_TAILORED_LLM_MODEL
-        || process.env.ANTIROT_TAILORED_LLM_MODEL
-        || "gemini-3.5-flash";
+    const env = { ...dotEnv, ...process.env, ...extraEnv };
+    const hasVertexCredentials = Boolean(env.GOOGLE_CLOUD_CREDENTIALS?.trim());
+    const tailoredProvider = hasVertexCredentials ? "vertex" : "unavailable";
+    const tailoredModel = "google/gemini-3.5-flash";
 
     return {
         dotEnv,
@@ -109,6 +127,13 @@ export async function startBackend(extraEnv = {}) {
 
     let output = "";
     let baseUrl;
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    async function stop() {
+        if (child.exitCode === null && child.signalCode === null && child.pid) {
+            child.kill("SIGTERM");
+        }
+        await closed;
+    }
     const startup = new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
             reject(new Error(`backend did not start in time\n${output}`));
@@ -127,6 +152,10 @@ export async function startBackend(extraEnv = {}) {
 
         child.stdout.on("data", onData);
         child.stderr.on("data", onData);
+        child.once("error", (error) => {
+            clearTimeout(timeout);
+            reject(error);
+        });
         child.on("exit", (code) => {
             if (!baseUrl) {
                 clearTimeout(timeout);
@@ -135,29 +164,26 @@ export async function startBackend(extraEnv = {}) {
         });
     });
 
-    baseUrl = await startup;
-    await waitForHealth(baseUrl);
-
-    return {
-        baseUrl,
-        output: () => output,
-        stop: async () => {
-            if (child.exitCode !== null) {
-                return;
-            }
-            child.kill("SIGTERM");
-            await new Promise((resolve) => child.once("exit", resolve));
-        }
-    };
+    try {
+        baseUrl = await startup;
+        await waitForHealth(baseUrl);
+        return { baseUrl, output: () => output, stop };
+    } catch (error) {
+        await stop();
+        throw error;
+    }
 }
 
 async function waitForHealth(baseUrl) {
-    for (let attempt = 0; attempt < 60; attempt += 1) {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
         try {
-            const response = await fetch(`${baseUrl}/v1/health`);
-            if (response.ok) {
-                return;
-            }
+            const response = await fetch(`${baseUrl}/v1/health`, {
+                signal: AbortSignal.timeout(Math.max(1, Math.min(2000, deadline - Date.now()))),
+                redirect: "error"
+            });
+            const body = await response.json();
+            if (response.ok && body.ok === true && body.service === "antirot-backend") return;
         } catch {
             // Retry until the listener is actually serving.
         }
@@ -182,7 +208,9 @@ export async function api(baseUrl, pathName, options = {}) {
         body = { raw: text };
     }
     if (!response.ok) {
-        throw new Error(`${options.method ?? "GET"} ${pathName} failed HTTP ${response.status}: ${text}`);
+        const error = new Error(`${options.method ?? "GET"} ${pathName} failed HTTP ${response.status}: ${text}`);
+        error.status = response.status;
+        throw error;
     }
     return body;
 }
@@ -200,9 +228,10 @@ export function authHeaders(token = configuredAdminToken()) {
 
 export async function resetFixture(baseUrl, label, options = {}) {
     const safe = label.replace(/[^a-z0-9-]/giu, "-").toLowerCase();
-    const userId = `userflow-${safe}-${Date.now()}`;
-    const deviceId = `device-${safe}-${Date.now()}`;
-    const deviceToken = `token-${safe}-${Date.now()}`;
+    const id = randomUUID();
+    const userId = `userflow-${safe}-${id}`;
+    const deviceId = `device-${safe}-${id}`;
+    const deviceToken = `token-${safe}-${id}`;
     const snapshot = await api(baseUrl, "/v1/test/reset", {
         method: "POST",
         headers: authHeaders(options.adminToken),

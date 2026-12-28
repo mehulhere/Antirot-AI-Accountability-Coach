@@ -203,9 +203,6 @@ struct GlassSheet: View {
                     withAnimation(resolvedAnimation) {
                         height = nextHeight
                     }
-                },
-                onCancelled: {
-                    isHandleDragging = false
                 }
             )
             .frame(maxWidth: .infinity)
@@ -260,7 +257,6 @@ struct GlassSheet: View {
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
@@ -327,7 +323,7 @@ struct GlassSheet: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .contentShape(Rectangle())
             .onTapGesture(perform: dismissDraftKeyboard)
-            .onChange(of: messages.count) { _, _ in
+            .onChange(of: messages.count, initial: true) { _, _ in
                 if let last = messages.last?.id {
                     withAnimation(.easeOut(duration: 0.25)) {
                         proxy.scrollTo(last, anchor: .bottom)
@@ -438,7 +434,6 @@ private struct ChatSheetHandleInput: UIViewRepresentable {
     var onBegan: () -> Void
     var onChanged: (CGFloat) -> Void
     var onEnded: (CGFloat) -> Void
-    var onCancelled: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -513,8 +508,8 @@ private struct ChatSheetHandleInput: UIViewRepresentable {
                     availableHeight: parent.availableHeight
                 )
                 parent.onEnded(nextHeight)
-            case .cancelled, .failed:
-                parent.onCancelled()
+            case .cancelled:
+                parent.onEnded(startHeight)
             default:
                 break
             }

@@ -120,8 +120,10 @@ mod tests {
         assert!(limiter.check_key("chat", "1", 2, minute));
         assert!(!limiter.check_key("chat", "1", 2, minute));
         assert!(limiter.check_key("chat", "new", 2, Duration::from_secs(15)));
-        assert!(!limiter.check_key("chat", "0", 2, minute));
-        assert!(!limiter.check_key("chat", "1", 2, minute));
+        let buckets = limiter.buckets.lock().unwrap();
+        assert!(!buckets.entries.contains_key("chat:0"));
+        assert_eq!(buckets.entries["chat:new"].count, 1);
+        assert_eq!(buckets.entries["chat:1"].count, 2);
     }
 
     #[test]

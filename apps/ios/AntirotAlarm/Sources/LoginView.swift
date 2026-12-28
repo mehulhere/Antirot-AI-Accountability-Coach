@@ -5,6 +5,7 @@ struct LoginView: View {
     @EnvironmentObject private var alarmCenter: AlarmCenter
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var isSigningIn = false
     @State private var appeared = false
     @State private var showFullError = false
 
@@ -38,9 +39,11 @@ struct LoginView: View {
                         Label("Continue with Google", systemImage: "arrow.right")
                     }
                     .buttonStyle(AntirotAccentButtonStyle(fullWidth: true))
+                    .disabled(isSigningIn)
 
-                    if !alarmCenter.lastMessage.isEmpty {
-                        Text(alarmCenter.lastMessage)
+                    let message = settings.statusMessage == "Not registered" ? alarmCenter.lastMessage : settings.statusMessage
+                    if !message.isEmpty {
+                        Text(message)
                             .font(.footnote)
                             .foregroundStyle(alarmCenter.lastErrorDetails == nil ? .arTextSecondary : .arDanger)
                             .multilineTextAlignment(.center)
@@ -77,11 +80,17 @@ struct LoginView: View {
     // MARK: - Actions
 
     private func signInWithGoogle() async {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        defer { isSigningIn = false }
         do {
             let response = try await GoogleAuthCenter.signIn(settings: settings)
             alarmCenter.lastMessage = "Signed in as \(response.email)"
             alarmCenter.lastErrorDetails = nil
             await alarmCenter.registerDevice()
+            if settings.registered, settings.pushToken.isEmpty {
+                RemoteNotificationRegistrar.register()
+            }
         } catch {
             let message = shortErrorMessage(error)
             settings.statusMessage = message
@@ -91,6 +100,9 @@ struct LoginView: View {
     }
 
     private func shortErrorMessage(_ error: Error) -> String {
+        if let sessionError = error as? SettingsStore.SessionError {
+            return sessionError.localizedDescription
+        }
         if let apiError = error as? APIClient.APIError {
             return apiError.shortMessage
         }

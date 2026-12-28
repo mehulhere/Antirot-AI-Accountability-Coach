@@ -145,10 +145,19 @@ struct APIClient {
         )
     }
 
+    static func alarmActionPath(alarmId: String, action: String) throws -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/%"))
+        guard let id = alarmId.addingPercentEncoding(withAllowedCharacters: allowed),
+              let segment = action.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            throw APIError.missingServerURL
+        }
+        return "/v1/alarms/\(id)/\(segment)"
+    }
+
     func acknowledge(alarmId: String, deviceId: String, action: String, minutes: Int? = nil) async throws -> AlarmActionResponse {
         let payload = AlarmActionRequest(deviceId: deviceId, action: action, at: Date(), minutes: minutes)
         let result = try await send(
-            path: "/v1/alarms/\(alarmId)/\(action)",
+            path: try Self.alarmActionPath(alarmId: alarmId, action: action),
             method: "POST",
             body: payload,
             response: AlarmActionResponse.self
@@ -397,9 +406,9 @@ struct APIClient {
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
             throw APIError.missingServerURL
         }
-        let basePath = components.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let basePath = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let routePath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        components.path = "/" + [basePath, routePath]
+        components.percentEncodedPath = "/" + [basePath, routePath]
             .filter { !$0.isEmpty }
             .joined(separator: "/")
         guard let url = components.url else {
@@ -432,11 +441,7 @@ struct APIClient {
 @MainActor
 enum AlarmActionReconciler {
     static func reconcile() async {
-        let settings = SettingsStore()
-        guard !settings.apiToken.isEmpty else { return }
-        let center = AlarmCenter()
-        await center.configure(settings: settings)
-        await center.reconcileAlarms()
+        await AlarmCenter.shared.reconcileAlarms()
     }
 }
 

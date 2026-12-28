@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import process from "node:process";
 
 const defaultWorkflow = "deploy-ios-testflight.yml";
@@ -116,11 +117,15 @@ export function evaluateTestFlightUpload(run, errorLog = "") {
     }
 
     if (uploadStep.conclusion !== "success") {
+        const failure = job.steps.slice(0, job.steps.indexOf(uploadStep)).find((step) => step.conclusion === "failure");
+        const failedBuild = failure ? /^(?:Compile |Build and Archive App)/u.test(failure.name) : hasBuildFailure(errorLog);
         return {
             ...withErrorLog(base, errorLog),
-            message: uploadStep.conclusion === "skipped" && hasBuildFailure(errorLog)
+            message: uploadStep.conclusion === "skipped" && failedBuild
                 ? `Build failed before ${uploadStepName}; ${uploadStepName} step concluded with skipped.`
-                : `${uploadStepName} step concluded with ${uploadStep.conclusion ?? "unknown"}.`
+                : uploadStep.conclusion === "skipped" && failure
+                    ? failure.name + " failed before " + uploadStepName + "."
+                    : `${uploadStepName} step concluded with ${uploadStep.conclusion ?? "unknown"}.`
         };
     }
 
@@ -196,7 +201,15 @@ function excerptDiagnosticLog(logText) {
 
     const headEnd = Math.min(lines.length, firstIndex + diagnosticContextLines + 1);
     const tailStart = Math.max(0, lastIndex - diagnosticContextLines);
-    return `${formatDiagnosticLines(lines.slice(start, headEnd))}\n...\n${formatDiagnosticLines(lines.slice(tailStart, end))}`;
+    const separator = "\n...\n";
+    const budget = Math.floor((maxDiagnosticExcerptChars - separator.length) / 2);
+    const head = formatDiagnosticLines(lines.slice(start, headEnd));
+    const tail = formatDiagnosticLines(lines.slice(tailStart, end));
+    // Preserve each diagnostic even if its surrounding context fills the window.
+    const headOffset = formatDiagnosticLines(lines.slice(start, firstIndex)).length;
+    const tailEnd = formatDiagnosticLines(lines.slice(tailStart, lastIndex + 1)).length;
+    return head.slice(Math.max(0, headOffset - 500)).slice(0, budget)
+        + separator + tail.slice(0, tailEnd + 500).slice(-budget);
 }
 
 function isDiagnosticLine(line) {
@@ -205,7 +218,7 @@ function isDiagnosticLine(line) {
 }
 
 function hasBuildFailure(logText) {
-    return /\*\* BUILD FAILED \*\*|Process completed with exit code \d+/iu.test(logText);
+    return /\*\* (?:BUILD|ARCHIVE) FAILED \*\*|The following build commands failed:/iu.test(logText);
 }
 
 function formatDiagnosticLines(lines) {
@@ -250,9 +263,15 @@ function parsePositiveInteger(value, name) {
     return parsed;
 }
 
-function ghJson(args) {
+function remainingTime(deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("TestFlight check timed out");
+    return remaining;
+}
+
+function ghJson(args, deadline) {
     try {
-        return JSON.parse(execFileSync("gh", args, { encoding: "utf8" }));
+        return JSON.parse(execFileSync("gh", args, { timeout: remainingTime(deadline), encoding: "utf8" }));
     } catch (error) {
         const stderr = error.stderr?.toString().trim();
         const detail = stderr ? ` ${stderr}` : "";
@@ -260,11 +279,11 @@ function ghJson(args) {
     }
 }
 
-function ghText(args) {
+function ghText(args, deadline) {
     try {
-        return execFileSync("gh", args, { encoding: "utf8", maxBuffer: maxGhBufferBytes });
+        return execFileSync("gh", args, { timeout: remainingTime(deadline), encoding: "utf8", maxBuffer: maxGhBufferBytes });
     } catch (error) {
-        return error.stdout?.toString() ?? error.stderr?.toString() ?? error.message;
+        return error.stdout?.toString().trim() || error.stderr?.toString().trim() || error.message;
     }
 }
 
@@ -285,7 +304,7 @@ function latestRunId(options) {
         "--json",
         "databaseId,status,conclusion,displayTitle,headBranch,url,createdAt,updatedAt",
         ...ghRunArgs(options)
-    ]);
+    ], options.deadline);
 
     const latestRun = runs[0];
     if (!latestRun?.databaseId) {
@@ -304,7 +323,7 @@ function fetchRun(options) {
         "--json",
         "databaseId,status,conclusion,displayTitle,headBranch,url,jobs",
         ...ghRunArgs(options)
-    ]);
+    ], options.deadline);
 }
 
 function sleep(seconds) {
@@ -318,7 +337,7 @@ function fetchFailedLog(runId, options) {
         runId,
         "--log-failed",
         ...ghRunArgs(options)
-    ]);
+    ], options.deadline);
 }
 
 function printResult(result, options) {
@@ -367,7 +386,7 @@ function checkOnce(options) {
 }
 
 function checkUntilTerminal(options) {
-    const startedAt = Date.now();
+    options = { ...options, deadline: Date.now() + options.timeoutSeconds * 1000 };
     const checkedOptions = options.runId ? options : { ...options, runId: latestRunId(options) };
 
     while (true) {
@@ -376,8 +395,8 @@ function checkUntilTerminal(options) {
             return result;
         }
 
-        const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
-        if (elapsedSeconds + options.pollIntervalSeconds > options.timeoutSeconds) {
+        const remaining = options.deadline - Date.now();
+        if (remaining <= 0) {
             return {
                 ...result,
                 status: "timeout",
@@ -385,7 +404,13 @@ function checkUntilTerminal(options) {
             };
         }
 
-        sleep(options.pollIntervalSeconds);
+        // Leave time for a last poll when the interval exceeds the remaining budget.
+        const reserve = Math.min(1000, options.timeoutSeconds * 100);
+        if (remaining <= reserve) {
+            sleep(remaining / 1000);
+            return { ...result, status: "timeout", message: "Timed out waiting for TestFlight upload." };
+        }
+        sleep(Math.min(options.pollIntervalSeconds, (remaining - reserve) / 1000));
     }
 }
 
@@ -397,7 +422,7 @@ function main() {
     process.exit(result.ok ? 0 : result.status === "running" ? 2 : 1);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
     try {
         main();
     } catch (error) {

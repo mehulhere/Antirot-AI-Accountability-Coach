@@ -68,7 +68,7 @@ public class GentleVoiceRecorder {
         }
         recorder = pendingRecorder;
         currentFile = file;
-        long now = System.currentTimeMillis();
+        long now = android.os.SystemClock.elapsedRealtime();
         startedAtMs = now;
         lastVoiceAtMs = now;
         this.callback = callback;
@@ -90,11 +90,19 @@ public class GentleVoiceRecorder {
             }
             file = null;
         }
-        recorder.release();
+        try {
+            recorder.release();
+        } catch (RuntimeException error) {
+            android.util.Log.w("AntirotVoice", "Recorder release failed.");
+        }
         recorder = null;
         currentFile = null;
         callback = null;
         recording = false;
+        if (file != null && file.length() == 0) {
+            file.delete();
+            return null;
+        }
         return file;
     }
 
@@ -103,7 +111,7 @@ public class GentleVoiceRecorder {
             return;
         }
 
-        long now = System.currentTimeMillis();
+        long now = android.os.SystemClock.elapsedRealtime();
         long elapsed = now - startedAtMs;
         if (elapsed >= HARD_CLIP_MS) {
             finishSegment();
@@ -138,7 +146,7 @@ public class GentleVoiceRecorder {
     private void finishSegment() {
         SegmentCallback savedCallback = callback;
         File file = stop();
-        if (file != null && savedCallback != null) {
+        if (savedCallback != null) {
             savedCallback.onSegmentReady(file);
         }
     }

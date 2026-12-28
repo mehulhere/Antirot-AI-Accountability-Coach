@@ -41,8 +41,10 @@ final class ChatSheetDetentsTests: XCTestCase {
     func testDownwardSwipeCollapsesDirectly() {
         let availableHeight: CGFloat = 800
 
-        let collapsed = ChatSheetDetents.nextCollapsedHeight(
+        let collapsed = ChatSheetDetents.finalHeight(
             from: ChatSheetDetents.fullHeight(availableHeight: availableHeight),
+            translationY: 24,
+            velocityY: 0,
             availableHeight: availableHeight
         )
 

@@ -22,11 +22,13 @@ enum BackendConnectionPresentation {
 struct HomeView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var alarmCenter: AlarmCenter
+    @EnvironmentObject private var completionAction: TaskCompletionAction
     @EnvironmentObject private var coach: CoachViewModel
     @EnvironmentObject private var navigation: AppNavigationModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var onboardingName = ""
+    @State private var nameError: String?
     @State private var showNamePrompt = false
     @State private var sheetHeight: CGFloat = ChatSheetDetents.collapsedHeight
     private let actionClearance: CGFloat = 132
@@ -36,7 +38,7 @@ struct HomeView: View {
     }
 
     var body: some View {
-        GeometryReader { _ in
+        GeometryReader { proxy in
             ZStack(alignment: .bottom) {
                 VStack(spacing: 12) {
                     homeHeader
@@ -62,6 +64,13 @@ struct HomeView: View {
                     onPlayVoiceMessage: { url in coach.playVoiceMessage(url) }
                 )
             }
+            .onChange(of: sheetHeight) { _, nextHeight in
+                if ChatSheetDetents.isCollapsed(nextHeight) {
+                    navigation.isAppBarHidden = false
+                } else if nextHeight > proxy.size.height * 0.72 {
+                    navigation.isAppBarHidden = true
+                }
+            }
         }
         .confettiOverlay(trigger: $coach.showConfetti)
         .background(Color.arBg.ignoresSafeArea())
@@ -74,15 +83,6 @@ struct HomeView: View {
         .onChange(of: coach.runtimeState) { _, _ in
             presentNamePromptIfNeeded()
         }
-        .onChange(of: sheetHeight) { _, nextHeight in
-            if navigation.isAppBarHidden {
-                if ChatSheetDetents.isCollapsed(nextHeight) {
-                    navigation.isAppBarHidden = false
-                }
-            } else if nextHeight > UIScreen.main.bounds.height * 0.72 {
-                navigation.isAppBarHidden = true
-            }
-        }
         .onDisappear {
             navigation.isAppBarHidden = false
         }
@@ -93,7 +93,7 @@ struct HomeView: View {
             }
             .disabled(onboardingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: {
-            Text("The rest can be handled by voice.")
+            Text(nameError ?? "The rest can be handled by voice.")
         }
     }
 }
@@ -146,7 +146,7 @@ private extension HomeView {
             PrimaryActionButton(
                 title: set.primary.title,
                 systemImage: set.primary.systemImage,
-                isBusy: coach.isSending
+                isBusy: coach.isSending || completionAction.isBusy
             ) {
                 Task { await sendStateButton(set.primary) }
             }
@@ -201,35 +201,15 @@ private extension HomeView {
             summary: "\(button.title) pressed.",
             detail: button.message
         )
-        if button.id == "done", settings.autoSnapshotOnStop {
-            await saveStopSnapshot()
+        if button.id == "done" {
+            await completionAction.send(message: button.message, settings: settings, coach: coach)
+            return
         }
         if button.triggersConfetti {
             coach.showConfetti = true
         }
         await coach.send(button.message, client: client)
         await coach.refreshRuntimeState(client: client, deviceId: settings.deviceId)
-    }
-
-    func saveStopSnapshot() async {
-        do {
-            let response = try await client.createMemorySnapshot(CreateMemorySnapshotRequest(
-                deviceId: settings.deviceId,
-                title: "Before stop",
-                reason: "auto_stop_ios"
-            ))
-            coach.recordDiagnosticEvent(
-                kind: "memory_snapshot.auto_saved",
-                summary: "Memory snapshot saved before stop.",
-                detail: response.snapshot.id
-            )
-        } catch {
-            coach.recordDiagnosticEvent(
-                kind: "memory_snapshot.auto_save_failed",
-                summary: "Memory snapshot before stop failed.",
-                detail: error.localizedDescription
-            )
-        }
     }
 
     func micTapped() async {
@@ -260,16 +240,20 @@ private extension HomeView {
 
     func presentNamePromptIfNeeded() {
         guard !settings.onboardingNameSent else { return }
-        showNamePrompt = coach.runtimeState == "onboarding" || coach.runtimeState == "unknown"
+        showNamePrompt = coach.runtimeState == "onboarding"
+            || (coach.runtimeState == "unknown" && coach.isBackendReachable == true)
     }
 
     func sendNameOnboarding() async {
         guard coach.isSessionActive else { return }
         let name = onboardingName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else {
+        guard !name.isEmpty, name.unicodeScalars.count <= 120 else {
+            nameError = "Enter a name of up to 120 characters."
             showNamePrompt = true
             return
         }
+        nameError = nil
+        settings.onboardingNameSent = false
         settings.onboardingName = name
         let timezone = TimeZone.current.identifier
         do {
@@ -282,7 +266,7 @@ private extension HomeView {
             await coach.refreshRuntimeState(client: client, deviceId: settings.deviceId)
         } catch {
             guard coach.isSessionActive else { return }
-            settings.onboardingNameSent = false
+            nameError = "Could not save your name. Please try again."
             showNamePrompt = true
             coach.recordDiagnosticEvent(kind: "onboarding.profile_failed", summary: "Onboarding profile failed.", detail: error.localizedDescription)
         }
@@ -295,5 +279,6 @@ private extension HomeView {
         .environmentObject(SettingsStore())
         .environmentObject(AlarmCenter())
         .environmentObject(CoachViewModel())
+        .environmentObject(TaskCompletionAction())
         .environmentObject(AppNavigationModel())
 }

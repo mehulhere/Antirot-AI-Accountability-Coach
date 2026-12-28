@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     if !res.status().is_success() {
-        panic!("Token server returned error: {}", res.text().await?);
+        return Err(format!("Token server returned {}", res.status()).into());
     }
 
     let token_resp: GcpTokenResponse = res.json().await?;
@@ -102,25 +102,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         println!("Result for {}: {}", model, response.status());
         if response.status().is_success() {
-            println!(
-                "SUCCESS! Model {} is available. Body: {}",
-                model,
-                response.text().await?
-            );
-            break;
-        } else {
-            let err_body = response.text().await?;
-            if err_body.contains("quota") || err_body.contains("Quota") {
-                println!(
-                    "SUCCESS (Quota limited)! Model {} is available but quota failed. Body: {}",
-                    model, err_body
-                );
-            } else {
-                println!("Error body: {}", err_body);
-            }
+            return Ok(());
         }
-        println!("--------------------------------------------------");
     }
 
-    Ok(())
+    Err("No model request succeeded".into())
 }

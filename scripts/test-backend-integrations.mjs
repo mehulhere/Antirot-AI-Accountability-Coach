@@ -6,7 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import crypto from "node:crypto";
 
-const repoRoot = path.resolve(new URL("..", import.meta.url).pathname);
+const repoRoot = path.resolve(import.meta.dirname, "..");
 
 const options = parseArgs(process.argv.slice(2));
 if (options.help) {
@@ -16,7 +16,7 @@ if (options.help) {
 
 const env = {
     ...readEnvFile(path.join(repoRoot, ".env"), false),
-    ...readEnvFile(options.envFile, false),
+    ...readEnvFile(options.envFile, Boolean(options.envFile)),
     ...process.env
 };
 
@@ -35,12 +35,12 @@ const results = [];
 let generatedAudio;
 
 try {
-    await checkHealth();
-    const ttsAudio = await checkTts();
-    generatedAudio = ttsAudio;
-    await checkStt(ttsAudio);
-    await checkMemory();
-    await checkLlmChat();
+    if (await checkHealth()) {
+        generatedAudio = await checkTts();
+        await checkStt(generatedAudio);
+        await checkMemory();
+        await checkLlmChat();
+    }
 } finally {
     printResults();
 }
@@ -57,9 +57,15 @@ process.exit(0);
 
 async function checkHealth() {
     const started = Date.now();
-    const body = await requestJson("/v1/health", { auth: false });
-    assert(body.ok === true, "health response missing ok=true");
-    pass("health", started, "backend responded");
+    try {
+        const body = await requestJson("/v1/health", { auth: false });
+        assert(body.ok === true && body.service === "antirot-backend", "Invalid backend health response");
+        pass("health", started, "backend responded");
+        return true;
+    } catch (error) {
+        failResult("health", started, error.message);
+        return false;
+    }
 }
 
 async function checkTts() {
@@ -115,7 +121,7 @@ async function checkStt(ttsAudio) {
         });
         assert(body.ok === true, "STT response missing ok=true");
         assert(typeof body.text === "string" && body.text.trim().length > 0, "STT text is empty");
-        pass("stt", started, `transcribed: ${body.text.trim().slice(0, 80)}`);
+        pass("stt", started, `transcribed ${body.text.trim().length} characters`);
     } catch (error) {
         failResult("stt", started, error.message);
     }
@@ -145,9 +151,9 @@ async function checkLlmChat() {
         });
         assert(body.ok === true, "chat response missing ok=true");
         assert(typeof body.reply === "string" && body.reply.trim().length > 0, "chat reply is empty");
-        pass("llm", started, body.reply.trim().slice(0, 120));
+        pass("chat", started, "Chat responded. Provider execution was not verified.");
     } catch (error) {
-        failResult("llm", started, error.message);
+        failResult("chat", started, error.message);
     }
 }
 
@@ -197,7 +203,7 @@ async function requestJson(pathName, options = {}) {
 
 function parseArgs(args) {
     const parsed = {
-        envFile: path.join(repoRoot, ".env"),
+        envFile: "",
         baseUrl: "",
         token: "",
         audioFile: "",
@@ -209,6 +215,9 @@ function parseArgs(args) {
         const arg = args[index];
         if (arg === "--help" || arg === "-h") {
             parsed.help = true;
+        } else if (["--env-file", "--base-url", "--token", "--audio-file", "--audio-content-type"].includes(arg)
+            && (!args[index + 1]?.trim() || args[index + 1].startsWith("-"))) {
+            fail(arg + " requires a value");
         } else if (arg === "--env-file") {
             parsed.envFile = path.resolve(args[++index]);
         } else if (arg === "--base-url") {
@@ -236,7 +245,7 @@ function readEnvFile(filePath, required = true) {
     }
 
     const result = {};
-    const regex = /^\s*([A-Za-z0-9_]+)\s*=\s*(?:'([^']*)'|"([^"]*)"|([^#\r\n]*))/gmu;
+    const regex = /^[ \t]*([A-Za-z0-9_]+)[ \t]*=[ \t]*(?:'([^']*)'|"([^"]*)"|([^#\r\n]*))/gmu;
     const content = fs.readFileSync(filePath, "utf8");
     let match;
     while ((match = regex.exec(content)) !== null) {
@@ -335,6 +344,6 @@ Checks:
   tts          POST /v1/speech/synthesize
   stt          POST /v1/speech/transcribe
   memory       GET  /v1/memory/longterm (read only, no embedding generation)
-  llm          POST /v1/chat
+  chat         POST /v1/chat
 `);
 }

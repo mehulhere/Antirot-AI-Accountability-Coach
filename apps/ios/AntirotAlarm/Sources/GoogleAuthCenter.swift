@@ -12,6 +12,8 @@ enum GoogleAuthCenter {
             throw GoogleAuthError.missingClientID
         }
 
+        let deviceId = settings.deviceId
+        let previousToken = settings.apiToken
         let client = APIClient(
             baseURL: settings.baseURL,
             apiToken: ""
@@ -31,7 +33,7 @@ enum GoogleAuthCenter {
 
         let request = GoogleAuthRequest(
             idToken: idToken,
-            deviceId: settings.deviceId,
+            deviceId: deviceId,
             platform: "ios",
             appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown",
             notificationCapability: settings.pushToken.isEmpty ? "local_notifications" : "remote_notification",
@@ -46,10 +48,14 @@ enum GoogleAuthCenter {
         } catch {
             throw GoogleAuthError.backendSignInFailed(error.localizedDescription)
         }
-        settings.apiToken = response.deviceToken
-        settings.userId = response.userId
-        settings.registered = true
-        settings.statusMessage = response.message
+        guard settings.isCurrentDevice(deviceId), settings.deviceId == deviceId,
+              settings.baseURL == client.baseURL, settings.apiToken == previousToken else {
+            throw SettingsStore.SessionError.changed
+        }
+        guard response.deviceId == deviceId else { throw SettingsStore.SessionError.invalidResponse }
+        try settings.completeRegistration(
+            ok: response.ok, token: response.deviceToken, user: response.userId, message: response.message
+        )
         return response
     }
 

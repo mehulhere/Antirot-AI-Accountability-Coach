@@ -31,10 +31,10 @@ enum AlarmNotificationActions {
 
     static func handle(response: UNNotificationResponse) async {
         let alarmId = response.notification.request.content.userInfo["alarmId"] as? String
-        guard let alarmId else { return }
+        guard let alarmId, response.notification.request.content.categoryIdentifier == categoryIdentifier else { return }
 
         let defaults = UserDefaults.standard
-        let serverURL = defaults.string(forKey: "serverURL").flatMap(URL.init(string:))
+        let serverURL = URL(string: await SettingsStore.normalizedServerURL(defaults.string(forKey: "serverURL")))
         let apiToken: String
         do {
             apiToken = try SecureTokenStore().load()
@@ -44,7 +44,7 @@ enum AlarmNotificationActions {
         }
         let deviceId = defaults.string(forKey: "deviceId") ?? "unknown-device"
         let client = APIClient(baseURL: serverURL, apiToken: apiToken)
-        let action = response.actionIdentifier == UNNotificationDefaultActionIdentifier ? "ack" : response.actionIdentifier
+        let action = response.actionIdentifier
 
         do {
             switch action {
@@ -52,10 +52,12 @@ enum AlarmNotificationActions {
                 try await client.acknowledge(alarmId: alarmId, deviceId: deviceId, action: "snooze", minutes: 9)
             case "need_more_time":
                 try await client.acknowledge(alarmId: alarmId, deviceId: deviceId, action: "snooze", minutes: 15)
-            case "stop", "ack":
+            case "stop", UNNotificationDefaultActionIdentifier:
                 try await client.acknowledge(alarmId: alarmId, deviceId: deviceId, action: "ack")
-            default:
+            case UNNotificationDismissActionIdentifier:
                 try await client.acknowledge(alarmId: alarmId, deviceId: deviceId, action: "clear")
+            default:
+                return
             }
             await AlarmActionReconciler.reconcile()
         } catch {

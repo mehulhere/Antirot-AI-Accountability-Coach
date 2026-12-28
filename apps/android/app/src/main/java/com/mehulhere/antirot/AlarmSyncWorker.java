@@ -57,6 +57,7 @@ public class AlarmSyncWorker extends Worker {
 
     // Periodic and immediate work have separate WorkManager identities. Keep the
     // network round trip out of AlarmScheduler's lock so logout can still proceed.
+    private static boolean restored;
     private static final Object SYNC_LOCK = new Object();
 
     @NonNull
@@ -76,6 +77,12 @@ public class AlarmSyncWorker extends Worker {
                 boolean applied = scheduler.runInCurrentSession(api, () -> {
                     scheduler.cancelSeries(batch.cancelledSeriesIds);
                     for (String id : batch.cancelledAlarmIds) scheduler.cancelAlarm(id);
+                    // Confirmed jobs are absent from the lease response. Reinstall future
+                    // schedules once per process, after applying server cancellations.
+                    if (!restored && scheduler.canScheduleAlarms()) {
+                        scheduler.restoreStoredAlarms();
+                        restored = true;
+                    }
                     for (AlarmJob alarm : batch.alarms) {
                         AlarmScheduler.ScheduleResult result = scheduler.schedule(alarm);
                         if (result.scheduled) scheduled.add(alarm);
@@ -83,6 +90,10 @@ public class AlarmSyncWorker extends Worker {
                     }
                 });
                 if (!applied) return Result.success();
+                if (!scheduler.cancellationsSaved()) {
+                    if (!scheduled.isEmpty()) api.reconcileAlarms(scheduled, java.util.Collections.emptyList());
+                    return Result.retry();
+                }
                 api.reconcileAlarms(scheduled, batch.cancelledSeriesIds);
                 if (!isStopped() && scheduler.hasLegacyAlarms() && api.isCurrentSession(context)) {
                     scheduler.restoreLegacyAlarms(api, api.fetchAlarmPreview());

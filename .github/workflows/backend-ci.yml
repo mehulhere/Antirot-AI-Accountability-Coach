@@ -75,4 +75,8 @@ jobs:
         run: npm run test:backend-userflows
 
       - name: Production security contracts
-        run: npm run test:production-contracts && npm run test:device-auth-boundaries && npm run test:alarm-reconciliation-contracts && npm run test:ci-security-contracts
+        run: |
+          node --run test:production-contracts
+          node --run test:device-auth-boundaries
+          node --run test:alarm-reconciliation-contracts
+          node --run test:ci-security-contracts

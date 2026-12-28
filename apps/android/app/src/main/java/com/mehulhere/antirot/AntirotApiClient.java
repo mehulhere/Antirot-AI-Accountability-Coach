@@ -9,6 +9,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.OutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -25,16 +26,20 @@ public class AntirotApiClient {
     private final String deviceId;
 
     public AntirotApiClient(Context context) {
-        SettingsStore settings = new SettingsStore(context);
-        serverUrl = settings.getServerUrl();
-        apiToken = settings.getApiToken();
-        deviceId = settings.getDeviceId();
+        synchronized (SettingsStore.class) {
+            SettingsStore settings = new SettingsStore(context);
+            serverUrl = settings.getServerUrl();
+            apiToken = settings.getApiToken();
+            deviceId = settings.getDeviceId();
+        }
     }
 
     boolean isCurrentSession(Context context) {
-        SettingsStore current = new SettingsStore(context);
-        return serverUrl.equals(current.getServerUrl()) && deviceId.equals(current.getDeviceId())
-                && apiToken.equals(current.getApiToken());
+        synchronized (SettingsStore.class) {
+            SettingsStore current = new SettingsStore(context);
+            return serverUrl.equals(current.getServerUrl()) && deviceId.equals(current.getDeviceId())
+                    && apiToken.equals(current.getApiToken());
+        }
     }
 
     List<AlarmJob> fetchAlarmPreview() throws Exception {
@@ -56,26 +61,75 @@ public class AntirotApiClient {
         }, callback);
     }
 
-    public void signInWithGoogle(String idToken, RegistrationCallback callback) {
+    static final class GoogleLogin {
+        final String deviceId;
+        final String deviceToken;
+        final String userId;
+        final String googleId;
+        final boolean renewal;
+
+        // The SDK ID only selects a candidate. The backend verifies the ID token
+        // and restricts device updates to the existing owner.
+        static boolean canRenew(boolean registered, String token, String userId,
+                                String previousGoogleId, String googleId) {
+            return registered && !token.trim().isEmpty() && !userId.trim().isEmpty()
+                    && !previousGoogleId.trim().isEmpty() && previousGoogleId.equals(googleId);
+        }
+
+        GoogleLogin(JSONObject response, String requestedDevice, String googleId,
+                    String expectedUser, String previousToken) {
+            deviceId = requiredString(response, "deviceId");
+            deviceToken = requiredString(response, "deviceToken");
+            userId = requiredString(response, "userId");
+            this.googleId = googleId;
+            renewal = expectedUser != null;
+            if (!Boolean.TRUE.equals(response.opt("ok")) || !deviceId.equals(requestedDevice)
+                    || deviceToken.equals(previousToken) || (renewal && !userId.equals(expectedUser))) {
+                throw new IllegalStateException("Google sign-in returned an unexpected session");
+            }
+        }
+
+        private static String requiredString(JSONObject response, String key) {
+            Object value = response.opt(key);
+            if (!(value instanceof String) || ((String) value).trim().isEmpty()
+                    || !value.equals(((String) value).trim())) {
+                throw new IllegalStateException("Invalid Google sign-in response");
+            }
+            return (String) value;
+        }
+    }
+
+    interface GoogleCallback extends Callback {
+        void onSignedIn(GoogleLogin login);
+    }
+
+    void signInWithGoogle(String idToken, String loginDeviceId, String googleId,
+                          String expectedUser, GoogleCallback callback) {
         runAsync(() -> {
+            if (expectedUser != null) {
+                // /auth/google rotates credentials without checking the previous bearer.
+                // Verify device access first using a read-only, non-leasing request.
+                new JSONArray(request("GET", "/v1/alarms/pending?deviceId="
+                        + android.net.Uri.encode(deviceId) + "&preview=true&limit=1", null));
+            }
             JSONObject body = new JSONObject();
             body.put("idToken", idToken);
-            body.put("deviceId", deviceId);
+            body.put("deviceId", loginDeviceId);
             body.put("platform", "android");
             body.put("appVersion", BuildConfig.VERSION_NAME);
             body.put("notificationCapability", "background_poll");
             body.put("usageCapability", "recent_summary");
             String text = request("POST", "/v1/auth/google", body);
-            JSONObject response = new JSONObject(text);
-            String deviceToken = response.optString("deviceToken", "");
-            if (deviceToken.isEmpty()) {
-                throw new IllegalStateException("Google sign-in returned no device credential");
-            }
-            callback.onRegistered(deviceToken);
+            callback.onSignedIn(new GoogleLogin(new JSONObject(text), loginDeviceId,
+                    googleId, expectedUser, apiToken));
         }, callback);
     }
 
-    public void acknowledge(String alarmId, String action, int minutes, Callback callback) {
+    interface AlarmActionCallback {
+        void complete(boolean inactive, String failure);
+    }
+
+    void acknowledge(String alarmId, String action, int minutes, AlarmActionCallback callback) {
         runAsync(() -> {
             JSONObject body = new JSONObject();
             body.put("deviceId", deviceId);
@@ -84,9 +138,15 @@ public class AntirotApiClient {
             if (minutes > 0) {
                 body.put("minutes", minutes);
             }
-            request("POST", "/v1/alarms/" + alarmId + "/" + action, body);
-            callback.onResult("Alarm " + action + " sent");
-        }, callback);
+            if (".".equals(alarmId) || "..".equals(alarmId)) throw new IllegalArgumentException("Invalid alarm ID");
+            try {
+                request("POST", "/v1/alarms/" + android.net.Uri.encode(alarmId) + "/" + action, body);
+                callback.complete(false, null);
+            } catch (HttpError error) {
+                if (!error.isTerminalAlarmAction(action)) throw error;
+                callback.complete(true, null);
+            }
+        }, failure -> callback.complete(false, failure));
     }
 
     // Called on the WorkManager thread so the lease, adapter changes and confirmation
@@ -223,22 +283,45 @@ public class AntirotApiClient {
         return connection;
     }
 
-    private String readResponse(HttpURLConnection connection) throws Exception {
+    static String readResponse(HttpURLConnection connection) throws Exception {
         int code = connection.getResponseCode();
+        InputStream stream = code < 300 ? connection.getInputStream() : connection.getErrorStream();
+        if (stream == null) throw new HttpError(code, "");
         StringBuilder builder = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                code < 300 ? connection.getInputStream() : connection.getErrorStream(),
-                StandardCharsets.UTF_8
-        ))) {
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
                 builder.append(line);
             }
         }
         if (code >= 300) {
-            throw new IllegalStateException("Server returned " + code + ": " + builder);
+            throw new HttpError(code, builder.toString());
         }
         return builder.toString();
+    }
+
+    static final class HttpError extends Exception {
+        final int code;
+        final String reason;
+
+        HttpError(int code, String body) {
+            super("Server returned " + code);
+            this.code = code;
+            String message = "";
+            try {
+                message = new JSONObject(body).optString("error", "");
+            } catch (org.json.JSONException ignored) {
+                // Proxies can return empty or non-JSON responses.
+            }
+            reason = message;
+        }
+
+        boolean isTerminalAlarmAction(String action) {
+            return (code == 404 && "not found".equals(reason))
+                    || (code == 409 && "snooze".equals(action)
+                    && ("alarm is no longer active".equals(reason)
+                    || "snooze was already applied with different parameters".equals(reason)));
+        }
     }
 
     private void write(OutputStream output, String value) throws Exception {
@@ -278,7 +361,11 @@ public class AntirotApiClient {
     private static List<AlarmJob> alarmList(JSONArray array) throws org.json.JSONException {
         List<AlarmJob> alarms = new ArrayList<>();
         for (int index = 0; index < array.length(); index++) {
-            alarms.add(AlarmJob.fromJson(array.getJSONObject(index)));
+            try {
+                alarms.add(AlarmJob.fromJson(array.getJSONObject(index)));
+            } catch (org.json.JSONException invalid) {
+                android.util.Log.w("AntirotAlarms", "Invalid alarm skipped; delivery remains unconfirmed.");
+            }
         }
         return alarms;
     }
@@ -289,9 +376,9 @@ public class AntirotApiClient {
             return values;
         }
         for (int index = 0; index < array.length(); index++) {
-            String value = array.optString(index, "");
-            if (!value.isEmpty()) {
-                values.add(value);
+            Object value = array.opt(index);
+            if (value instanceof String && !((String) value).trim().isEmpty()) {
+                values.add((String) value);
             }
         }
         return values;

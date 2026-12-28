@@ -25,20 +25,23 @@ public struct CurrentTaskSnapshot: Codable, Equatable {
         self.seriesId = seriesId
     }
 
-    public static let empty = CurrentTaskSnapshot(
-        title: "No active task",
-        subtitle: "Open Antirot when you are ready to work.",
-        mode: "idle"
-    )
+    public static var empty: CurrentTaskSnapshot {
+        CurrentTaskSnapshot(
+            title: "No active task",
+            subtitle: "Open Antirot when you are ready to work.",
+            mode: "idle"
+        )
+    }
 }
 
 public enum SharedTaskStore {
     public static let appGroupId = "group.com.mehulhere.antirot"
+    @TaskLocal static var testSuiteName: String?
     private static let currentTaskKey = "currentTaskSnapshot"
 
     public static func read() -> CurrentTaskSnapshot {
         guard
-            let defaults = UserDefaults(suiteName: appGroupId),
+            let defaults = UserDefaults(suiteName: testSuiteName ?? appGroupId),
             let data = defaults.data(forKey: currentTaskKey),
             let snapshot = try? JSONDecoder().decode(CurrentTaskSnapshot.self, from: data)
         else {
@@ -49,13 +52,13 @@ public enum SharedTaskStore {
 
     public static func write(_ snapshot: CurrentTaskSnapshot) -> Bool {
         guard
-            let defaults = UserDefaults(suiteName: appGroupId),
+            let defaults = UserDefaults(suiteName: testSuiteName ?? appGroupId),
             let data = try? JSONEncoder().encode(snapshot)
         else {
             return false
         }
         defaults.set(data, forKey: currentTaskKey)
-        if #available(iOS 14.0, *) {
+        if testSuiteName == nil, #available(iOS 14.0, *) {
             WidgetCenter.shared.reloadTimelines(ofKind: "AntirotCurrentTaskWidget")
         }
         return true

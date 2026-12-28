@@ -18,9 +18,8 @@ final class DiagnosticsReporterTests: XCTestCase {
 
         let exchanges = DiagnosticsReporter.lastExchanges(from: messages)
 
-        XCTAssertEqual(exchanges.count, 3)
-        XCTAssertEqual(exchanges[0].user, "User 2")
-        XCTAssertEqual(exchanges[2].coach, "Coach 4")
+        XCTAssertEqual(exchanges.map(\.user), ["User 2", "User 3", "User 4"])
+        XCTAssertEqual(exchanges.map(\.coach), ["Coach 2", "Coach 3", "Coach 4"])
     }
 
     func testChangedMemoryRowsSkipUnchangedAndUnobservedRows() {

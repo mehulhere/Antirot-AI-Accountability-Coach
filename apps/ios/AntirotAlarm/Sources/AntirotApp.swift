@@ -4,8 +4,8 @@ import UserNotifications
 @main
 struct AntirotApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @StateObject private var settings = SettingsStore()
-    @StateObject private var alarmCenter = AlarmCenter()
+    @StateObject private var settings = AlarmCenter.appSettings
+    @StateObject private var alarmCenter = AlarmCenter.shared
 
     var body: some Scene {
         WindowGroup {
@@ -38,28 +38,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     ) {
         PushTokenStore.save(deviceToken.map { String(format: "%02x", $0) }.joined())
         Task { @MainActor in
-            let settings = SettingsStore()
+            let settings = AlarmCenter.appSettings
             guard !settings.apiToken.isEmpty else { return }
 
-            let client = APIClient(baseURL: settings.baseURL, apiToken: settings.apiToken)
-            do {
-                let response = try await client.registerDevice(DeviceRegistrationRequest(
-                    deviceId: settings.deviceId,
-                    platform: "ios",
-                    appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
-                    notificationCapability: "remote_notification",
-                    usageCapability: await ScreenTimeCenter.currentCapability(),
-                    pushProvider: "apns",
-                    pushToken: settings.pushToken.isEmpty ? nil : settings.pushToken
-                ))
-                if let deviceToken = response.deviceToken {
-                    settings.apiToken = deviceToken
-                }
-                settings.registered = response.ok
-                settings.statusMessage = response.message ?? "Registered as \(response.deviceId)"
-            } catch {
-                print("🔴 FALLBACK: APNs token backend registration failed - Reason: \(error.localizedDescription) - Impact: backend wake pushes may not reach this device until next manual registration")
-            }
+            await AlarmCenter.shared.registerDevice(remotePush: true)
         }
     }
 
@@ -76,17 +58,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         Task { @MainActor in
-            let settings = SettingsStore()
+            let settings = AlarmCenter.appSettings
             guard !settings.apiToken.isEmpty else {
                 print("🔴 FALLBACK: APNs wake ignored - Reason: device is not signed in - Impact: alarm remains pending until login/poll")
                 completionHandler(.noData)
                 return
             }
 
-            let alarmCenter = AlarmCenter()
-            await alarmCenter.configure(settings: settings)
-            await alarmCenter.pollPendingAlarms()
-            completionHandler(alarmCenter.lastErrorDetails == nil ? .newData : .failed)
+            let result = await AlarmCenter.shared.pollPendingAlarms()
+            completionHandler(result)
         }
     }
 

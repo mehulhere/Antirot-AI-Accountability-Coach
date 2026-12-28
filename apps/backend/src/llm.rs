@@ -15,14 +15,13 @@ use crate::alarm::{persist_alarm, AlarmWrite};
 use crate::config::Config;
 use crate::error::{AppError, AppResult};
 use crate::memory::{
-    distill_idle_if_due, distill_today, note_sleep_started, note_wake_logged,
+    distill_date, distill_idle_if_due, note_sleep_started, note_wake_logged,
     process_memory_index_jobs, search_memory, sleep_metrics_report, user_day_for,
 };
 use crate::models::AlarmKind;
 use crate::prompt::{
     build_coach_system_prompt, default_memory_for_key, memory_descriptor, memory_descriptors,
-    BuiltPrompt, MemorySection, PromptBuildReport, PromptContext, DEFAULT_COACH_TODO,
-    DEFAULT_DAILY_SUMMARY, DEFAULT_MISCELLANEOUS_TODO, DEFAULT_ROUTINE, DEFAULT_SLEEP,
+    BuiltPrompt, MemorySection, PromptBuildReport, PromptContext, DEFAULT_ROUTINE, DEFAULT_SLEEP,
     DEFAULT_TASKS, DEFAULT_WORK_LOG,
 };
 use crate::secrets::decrypt_byok_key;
@@ -205,6 +204,12 @@ fn provider_fallback_message(kind: ProviderFailureKind) -> &'static str {
 }
 
 fn decode_tool_batch(calls: &[LlmToolCall]) -> Result<Vec<ToolInput>, String> {
+    let mut ids = std::collections::HashSet::new();
+    for call in calls {
+        if call.r#type != "function" || call.id.trim().is_empty() || !ids.insert(&call.id) {
+            return Err("expected function calls with unique nonempty IDs".to_string());
+        }
+    }
     calls
         .iter()
         .map(|call| decode_tool_input(&call.function.name, &call.function.arguments))
@@ -331,6 +336,9 @@ where
 }
 
 fn parse_tool_args<T: for<'de> Deserialize<'de>>(name: &str, args: &str) -> Result<T, String> {
+    if !args.trim_start().starts_with('{') {
+        return Err(format!("invalid arguments for {name}: expected an object"));
+    }
     serde_json::from_str(args).map_err(|err| format!("invalid arguments for {name}: {err}"))
 }
 
@@ -432,12 +440,22 @@ fn decode_tool_input(name: &str, args: &str) -> Result<ToolInput, String> {
         }
         "set_routine_categories" => {
             let input: SetRoutineCategoriesInput = parse_tool_args(name, args)?;
+            let raw: Value = serde_json::from_str(args).map_err(|err| err.to_string())?;
+            if raw["categories"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| !item.is_object()))
+            {
+                return Err("categories must contain objects".to_string());
+            }
             if input.categories.len() > 50 {
                 return Err("categories must contain at most 50 items".to_string());
             }
             for category in &input.categories {
                 validate_text("category.name", &category.name, 120)?;
                 validate_text("category.description", &category.description, 1_000)?;
+                if render_routine_category(category).is_none() {
+                    return Err("category requires a usable name and description".to_string());
+                }
                 if let Some(cadence) = &category.cadence {
                     validate_text("category.cadence", cadence, 120)?;
                 }
@@ -706,9 +724,10 @@ fn claim_outbox_query() -> &'static str {
     "WITH candidates AS (
          SELECT id FROM chat_effect_outbox
          WHERE turn_id IN (SELECT id FROM chat_turns WHERE user_id = $2)
+           AND id IS DISTINCT FROM $3
            AND (status = 'pending'
             OR (status = 'in_progress' AND lease_expires_at <= now()))
-         ORDER BY created_at ASC
+         ORDER BY updated_at ASC, created_at ASC, id ASC
          FOR UPDATE SKIP LOCKED
          LIMIT 1
      )
@@ -799,15 +818,28 @@ fn validate_lease_fence(active: &str, supplied: &str, status: &str) -> Result<()
     }
 }
 
+fn request_id_spellings(id: Uuid) -> Vec<String> {
+    vec![
+        id.to_string(),
+        id.simple().to_string(),
+        id.braced().to_string(),
+        id.urn().to_string(),
+    ]
+}
+
 async fn claim_chat_turn(
     pool: &Pool,
     user_id: &str,
     user_message: &str,
     request_id: Option<&str>,
 ) -> AppResult<TurnClaim> {
-    let request_id = request_id
-        .map(str::to_string)
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let id = request_id
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|_| AppError::BadRequest("requestId must be a UUID".into()))?
+        .unwrap_or_else(Uuid::new_v4);
+    let spellings = request_id_spellings(id);
+    let original = request_id.unwrap_or(&spellings[0]);
     let message_hash = sha256_hex(user_message);
     let mut client = pool.get().await?;
     let transaction = client.transaction().await?;
@@ -820,14 +852,24 @@ async fn claim_chat_turn(
         )
         .await?;
 
-    if let Some(row) = transaction
-        .query_opt(
+    // Older clients persisted the supplied spelling. Preserve exact replays even
+    // when two historical turns share a UUID, but never guess between aliases.
+    let matches = transaction
+        .query(
             "SELECT id, message_hash, status, visible_reply, lease_expires_at > now() AS lease_active
-             FROM chat_turns WHERE user_id = $1 AND request_id = $2 FOR UPDATE",
-            &[&user_id, &request_id],
+             FROM chat_turns WHERE user_id = $1 AND (request_id = $3 OR (
+                 NOT EXISTS (SELECT 1 FROM chat_turns WHERE user_id = $1 AND request_id = $3)
+                 AND lower(request_id) = ANY($2::TEXT[])
+             )) ORDER BY id LIMIT 2 FOR UPDATE",
+            &[&user_id, &spellings, &original],
         )
-        .await?
-    {
+        .await?;
+    if let Some(row) = matches.first() {
+        if matches.len() > 1 {
+            return Err(AppError::Conflict(
+                "ambiguous requestId; retry with the original spelling".into(),
+            ));
+        }
         let stored_hash: String = row.get("message_hash");
         validate_request_hash(&stored_hash, &message_hash).map_err(AppError::Conflict)?;
         let status: String = row.get("status");
@@ -865,6 +907,7 @@ async fn claim_chat_turn(
         });
     }
 
+    let request_id = id.to_string();
     let turn_id = Uuid::new_v4().to_string();
     let lease_token = Uuid::new_v4().to_string();
     transaction
@@ -1016,28 +1059,91 @@ async fn load_fenced_curated_reply(
     Ok(row.get("curated_reply"))
 }
 
+fn bedtime_target(
+    date: Option<&str>,
+    timezone: Option<&str>,
+) -> AppResult<Option<(chrono::NaiveDate, chrono_tz::Tz)>> {
+    match (date, timezone) {
+        (Some(date), Some(zone)) => Ok(Some((
+            date.parse()
+                .map_err(|_| AppError::BadRequest("invalid bedtime date".into()))?,
+            zone.parse()
+                .map_err(|_| AppError::BadRequest("invalid bedtime timezone".into()))?,
+        ))),
+        (None, None) => Ok(None),
+        _ => Err(AppError::BadRequest("incomplete bedtime date".into())),
+    }
+}
+
+async fn process_bedtime_distillation(
+    client: &mut tokio_postgres::Client,
+    user_id: &str,
+    outbox_id: &str,
+    lease_token: &str,
+) -> AppResult<()> {
+    let transaction = client.transaction().await?;
+    crate::db::lock_account(&transaction, user_id).await?;
+    // Waiting for the account can outlive the claim. Fence before reading memory.
+    let Some(row) = transaction
+        .query_opt(
+            "UPDATE chat_effect_outbox
+             SET status='completed', attempts=attempts+1, updated_at=clock_timestamp()
+             WHERE id=$1 AND lease_token=$2 AND status='in_progress'
+               AND lease_expires_at > clock_timestamp()
+               AND turn_id IN (SELECT id FROM chat_turns WHERE user_id=$3)
+             RETURNING created_at, payload->>'completed_date', payload->>'timezone'",
+            &[&outbox_id, &lease_token, &user_id],
+        )
+        .await?
+    else {
+        return Err(AppError::Conflict("bedtime effect lease expired".into()));
+    };
+    let (date, timezone) = match bedtime_target(row.get(1), row.get(2))? {
+        Some(target) => target,
+        None => {
+            // Legacy jobs recorded only the transaction time, not the original zone.
+            let day = user_day_for(&transaction, user_id, row.get(0)).await?;
+            (day.completed_date(), day.timezone())
+        }
+    };
+    distill_date(&transaction, user_id, date, timezone, "good_night").await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
 async fn process_pending_effects(
-    client: &tokio_postgres::Client,
+    client: &mut tokio_postgres::Client,
     config: &Config,
     user_id: &str,
 ) -> AppResult<()> {
-    let lease_token = Uuid::new_v4().to_string();
-    let rows = client
-        .query(claim_outbox_query(), &[&lease_token, &user_id])
-        .await?;
-    for row in rows {
+    // A sleep start enqueues both indexing and distillation. Claim separately
+    // so the second lease starts only after the first effect has finished.
+    let mut previous_id: Option<String> = None;
+    for _ in 0..2 {
+        let lease_token = Uuid::new_v4().to_string();
+        let Some(row) = client
+            .query_opt(
+                claim_outbox_query(),
+                &[&lease_token, &user_id, &previous_id],
+            )
+            .await?
+        else {
+            break;
+        };
         let outbox_id: String = row.get("id");
         let effect_kind: String = row.get("effect_kind");
         let result = match effect_kind.as_str() {
             "memory_reindex" => process_memory_index_jobs(client, config, user_id).await,
-            "nightly_distill" => distill_today(client, config, user_id, "good_night")
-                .await
-                .map(|_| ()),
+            "nightly_distill" => {
+                process_bedtime_distillation(client, user_id, &outbox_id, &lease_token).await
+            }
             other => Err(AppError::BadRequest(format!(
                 "unknown chat effect outbox kind {other}"
             ))),
         };
         match result {
+            // Bedtime completion commits with the summary and marker.
+            Ok(()) if effect_kind == "nightly_distill" => {}
             Ok(()) => {
                 client
                     .execute(
@@ -1061,6 +1167,7 @@ async fn process_pending_effects(
                     .await?;
             }
         }
+        previous_id = Some(outbox_id);
     }
     process_alarm_wake_outbox(client, config, user_id).await?;
     Ok(())
@@ -1132,19 +1239,21 @@ async fn process_alarm_wake_outbox_scoped(
     let alarm_id: String = row.get("alarm_id");
     let device = client
         .query_opt(
-            "SELECT push_provider, push_token FROM devices WHERE device_id = $1",
+            "SELECT platform, push_provider, push_token FROM devices WHERE device_id = $1",
             &[&device_id],
         )
         .await?;
-    let (push_provider, push_token) = device
+    let (ios, push_provider, push_token) = device
         .map(|row| {
             (
+                row.get::<_, String>("platform") == "ios",
                 row.get::<_, Option<String>>("push_provider"),
                 row.get::<_, Option<String>>("push_token"),
             )
         })
-        .unwrap_or((None, None));
-    if push_provider.as_deref() != Some("apns") {
+        .unwrap_or((false, None, None));
+    let awaiting_registration = ios && push_provider.is_none() && push_token.is_none();
+    if push_provider.as_deref() != Some("apns") && !awaiting_registration {
         client
             .execute(
                 "UPDATE alarm_wake_outbox SET status = 'completed', attempts = attempts + 1,
@@ -1162,7 +1271,7 @@ async fn process_alarm_wake_outbox_scoped(
             client
                 .execute(
                     "UPDATE alarm_wake_outbox SET status = 'pending', lease_token = NULL,
-                         lease_expires_at = NULL, attempts = attempts + 1,
+                         lease_expires_at = NULL,
                          next_attempt_at=now()+interval '5 minutes',
                          last_error='device has no APNs token', updated_at = now()
                      WHERE id = $1 AND lease_token = $2",
@@ -1218,16 +1327,18 @@ pub async fn chat_with_coach(
         } => (turn_id, lease_token),
     };
     let (turn_id, lease_token) = turn_id;
-    match chat_with_coach_inner(pool, config, user_id, user_message, &turn_id, &lease_token).await {
-        Ok(reply) => {
-            complete_chat_turn(pool, user_id, &turn_id, &lease_token, &reply).await?;
-            Ok(reply)
-        }
-        Err(err) => {
-            fail_chat_turn(pool, &turn_id, &lease_token).await;
-            Err(err)
-        }
+    let result = async {
+        let reply =
+            chat_with_coach_inner(pool, config, user_id, user_message, &turn_id, &lease_token)
+                .await?;
+        complete_chat_turn(pool, user_id, &turn_id, &lease_token, &reply).await?;
+        Ok(reply)
     }
+    .await;
+    if result.is_err() {
+        fail_chat_turn(pool, &turn_id, &lease_token).await;
+    }
+    result
 }
 
 async fn chat_with_coach_inner(
@@ -1294,7 +1405,7 @@ async fn chat_with_coach_inner(
         }
     }
     let mut client = pool.get().await?;
-    process_pending_effects(&client, config, user_id).await?;
+    process_pending_effects(&mut client, config, user_id).await?;
 
     // Resolve LLM key, provider, and model based on subscription tier
     let (mut api_key, provider, model) = if tier == "byok" && user_id != "admin" {
@@ -1375,16 +1486,19 @@ async fn chat_with_coach_inner(
         .iter()
         .map(|row| {
             let tool_calls_str: Option<String> = row.get("tool_calls");
-            let tool_calls = tool_calls_str.and_then(|value| serde_json::from_str(&value).ok());
-            LlmMessage {
+            let tool_calls = tool_calls_str
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            Ok(LlmMessage {
                 role: row.get("role"),
                 content: row.get("content"),
                 tool_calls,
                 tool_call_id: row.get("tool_call_id"),
                 name: row.get("name"),
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<AppResult<Vec<_>>>()?;
     recover_incomplete_tool_batch(
         &mut client,
         config,
@@ -1396,26 +1510,23 @@ async fn chat_with_coach_inner(
     )
     .await?;
     let recovered_curated_reply = load_fenced_curated_reply(&client, turn_id, lease_token).await?;
-    if let Some(persisted_final) = internal_messages.last().filter(|message| {
-        message.role == "assistant"
-            && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-            && message
-                .content
-                .as_deref()
-                .is_some_and(|content| !content.trim().is_empty())
+    // Older turns may have saved invalid finals before validating the reply.
+    while let Some(message) = internal_messages.last().filter(|message| {
+        message.role == "assistant" && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
     }) {
-        let content = persisted_final.content.as_deref().unwrap_or_default();
-        return if let Some(curated_reply) = recovered_curated_reply {
-            Ok(curated_reply)
-        } else {
-            validated_model_reply(content)
-        };
+        if let Ok(reply) = final_reply(
+            recovered_curated_reply.as_deref(),
+            message.content.as_deref(),
+        ) {
+            return Ok(reply);
+        }
+        internal_messages.pop();
     }
     // 3. Assemble system prompt with current memory context.
     let tools = get_tool_definitions();
     let tool_count = tools.as_array().map(|items| items.len()).unwrap_or(0);
     let built_prompt = build_prompt_for_user(
-        &client,
+        &mut client,
         config,
         user_id,
         &provider,
@@ -1476,9 +1587,7 @@ async fn chat_with_coach_inner(
 
     let mut loop_count = 0;
     let max_loops = 5;
-    let mut final_text = String::new();
     let mut last_curated_reply = recovered_curated_reply;
-    let mut completed = false;
 
     while loop_count < max_loops {
         loop_count += 1;
@@ -1511,7 +1620,7 @@ async fn chat_with_coach_inner(
             .await
             .map_err(|err| {
                 error!(user_id, loop_count, error = %err, "{}", provider_fallback_message(ProviderFailureKind::Transport));
-                AppError::BadRequest(format!("LLM API request failed: {err}"))
+                AppError::Upstream("LLM API request failed".to_string())
             })?;
 
         if !response.status().is_success() {
@@ -1541,7 +1650,7 @@ async fn chat_with_coach_inner(
                     "{}",
                     provider_fallback_message(ProviderFailureKind::MissingMessage)
                 );
-                AppError::BadRequest("LLM provider returned an invalid response shape".to_string())
+                AppError::Upstream("LLM provider returned an invalid response shape".to_string())
             })?;
         let content = message_val
             .get("content")
@@ -1558,24 +1667,27 @@ async fn chat_with_coach_inner(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|err| {
                         error!(user_id, loop_count, error = %err, "{}", provider_fallback_message(ProviderFailureKind::MalformedToolCall));
-                        AppError::BadRequest("LLM provider returned malformed tool calls".to_string())
+                        AppError::Upstream("LLM provider returned malformed tool calls".to_string())
                     })?,
             ),
             Some(_) => {
                 error!(user_id, loop_count, "{}", provider_fallback_message(ProviderFailureKind::WrongToolCallsType));
-                return Err(AppError::BadRequest(
+                return Err(AppError::Upstream(
                     "LLM provider returned malformed tool calls".to_string(),
                 ));
             }
         };
-        if content.is_none() && tool_calls.as_ref().is_none_or(Vec::is_empty) {
+        if content.is_none()
+            && tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && last_curated_reply.is_none()
+        {
             error!(
                 user_id,
                 loop_count,
                 "{}",
                 provider_fallback_message(ProviderFailureKind::EmptyResponse)
             );
-            return Err(AppError::BadRequest(
+            return Err(AppError::Upstream(
                 "LLM provider returned no content or tool calls".to_string(),
             ));
         }
@@ -1583,12 +1695,21 @@ async fn chat_with_coach_inner(
             Some(calls) if !calls.is_empty() => {
                 Some(decode_tool_batch(calls).map_err(|err| {
                     error!(user_id, loop_count, error = %err, "🔴 FALLBACK: coach tool batch rejected - Reason: at least one tool had invalid arguments - Impact: no action executed");
-                    AppError::BadRequest(format!("Coach tool batch rejected: {err}"))
+                    AppError::Upstream(format!("Coach tool batch rejected: {err}"))
                 })?)
             }
             _ => None,
         };
         client = pool.get().await?;
+
+        let reply = if decoded_tool_batch.is_none() {
+            Some(final_reply(
+                last_curated_reply.as_deref(),
+                content.as_deref(),
+            )?)
+        } else {
+            None
+        };
 
         // Save LLM response to messages
         let response_msg = LlmMessage {
@@ -1606,12 +1727,16 @@ async fn chat_with_coach_inner(
         let tool_calls_json = tool_calls
             .as_ref()
             .map(|tc| serde_json::to_string(tc).unwrap());
-        client
+        let inserted = client
             .execute(
                 "
                 INSERT INTO chat_messages
                     (id, user_id, role, content, tool_calls, is_visible, turn_id)
-                VALUES ($1, $2, 'assistant', $3, $4::TEXT::JSONB, FALSE, $5)
+                SELECT $1, $2, 'assistant', $3, $4::TEXT::JSONB, FALSE, id
+                FROM chat_turns
+                WHERE id = $5 AND user_id = $2 AND lease_token = $6
+                  AND status = 'processing' AND lease_expires_at > now()
+                FOR UPDATE
                 ",
                 &[
                     &assistant_msg_id,
@@ -1619,19 +1744,20 @@ async fn chat_with_coach_inner(
                     &content,
                     &tool_calls_json,
                     &turn_id,
+                    &lease_token,
                 ],
             )
             .await?;
+        if inserted != 1 {
+            return Err(AppError::Conflict(
+                "chat turn lease was fenced before saving provider response".to_string(),
+            ));
+        }
+        if let Some(reply) = reply {
+            return Ok(reply);
+        }
 
         if let Some(calls) = tool_calls {
-            if calls.is_empty() {
-                if let Some(text) = content {
-                    final_text = validated_model_reply(&text)?;
-                }
-                completed = true;
-                break;
-            }
-
             let decoded_calls =
                 decoded_tool_batch.expect("non-empty tool batch was validated before persistence");
 
@@ -1648,7 +1774,7 @@ async fn chat_with_coach_inner(
                 },
             )
             .await?;
-            process_pending_effects(&client, config, user_id).await?;
+            process_pending_effects(&mut client, config, user_id).await?;
             last_curated_reply = load_fenced_curated_reply(&client, turn_id, lease_token).await?;
 
             for (call, outcome) in executed_batch {
@@ -1664,28 +1790,23 @@ async fn chat_with_coach_inner(
                 request_messages.push(tool_msg.clone());
                 messages.push(tool_msg);
             }
-        } else {
-            if let Some(text) = content {
-                final_text = validated_model_reply(&text)?;
-            }
-            completed = true;
-            break;
         }
     }
 
-    if !completed {
-        error!(user_id, max_loops, "🔴 FALLBACK: coach orchestration exhausted - Reason: provider requested more than five tool rounds - Impact: no reply committed");
-        return Err(AppError::BadRequest(
-            "Coach orchestration exceeded the maximum tool rounds".to_string(),
-        ));
+    if let Some(reply) = last_curated_reply {
+        return Ok(reply);
     }
+    error!(user_id, max_loops, "🔴 FALLBACK: coach orchestration exhausted - Reason: provider requested more than five tool rounds - Impact: no reply committed");
+    Err(AppError::BadRequest(
+        "Coach orchestration exceeded the maximum tool rounds".to_string(),
+    ))
+}
 
-    let final_text = if let Some(curated_reply) = last_curated_reply {
-        curated_reply
-    } else {
-        validated_model_reply(&final_text)?
-    };
-    Ok(final_text)
+fn final_reply(curated: Option<&str>, provider: Option<&str>) -> AppResult<String> {
+    match curated {
+        Some(reply) => Ok(reply.to_string()),
+        None => validated_model_reply(provider.unwrap_or_default()),
+    }
 }
 
 fn sanitize_user_facing_reply(text: &str) -> String {
@@ -1696,6 +1817,7 @@ fn sanitize_user_facing_reply(text: &str) -> String {
     let first_line_normalized = first_line
         .trim()
         .trim_start_matches('#')
+        .trim_end_matches(':')
         .trim()
         .to_ascii_lowercase();
     let reasoning_heading = matches!(
@@ -1738,6 +1860,7 @@ fn validated_model_reply(text: &str) -> AppResult<String> {
         .unwrap_or_default()
         .trim()
         .trim_start_matches('#')
+        .trim_end_matches(':')
         .trim()
         .to_ascii_lowercase();
     let reasoning_prefixed = matches!(
@@ -1749,7 +1872,7 @@ fn validated_model_reply(text: &str) -> AppResult<String> {
             | "reasoning"
     );
     if sanitized.trim().is_empty() || (reasoning_prefixed && sanitized.trim() == text.trim()) {
-        return Err(AppError::BadRequest(
+        return Err(AppError::Upstream(
             "LLM provider returned no valid user-facing reply".to_string(),
         ));
     }
@@ -1817,11 +1940,6 @@ fn advance_curated_reply(
     } else {
         current
     }
-}
-
-#[cfg(test)]
-fn recovered_visible_reply(curated_reply: Option<String>, provider_reply: &str) -> String {
-    curated_reply.unwrap_or_else(|| provider_reply.to_string())
 }
 
 fn user_facing_tool_result(
@@ -2053,7 +2171,7 @@ fn gemini_minimal_thinking_extra_body(provider: &str, model: &str) -> Option<Val
 }
 
 async fn build_prompt_for_user(
-    client: &tokio_postgres::Client,
+    client: &mut tokio_postgres::Client,
     config: &Config,
     user_id: &str,
     provider: &str,
@@ -2064,14 +2182,15 @@ async fn build_prompt_for_user(
     let now = Utc::now();
     let user_day = user_day_for(client, user_id, now).await?;
     let today_log_key = user_day.work_log_key();
-    let today_log = get_memory_or_init(client, user_id, &today_log_key, DEFAULT_WORK_LOG).await?;
+    let today_log =
+        prompt_memory_or_init(client, user_id, &today_log_key, DEFAULT_WORK_LOG).await?;
 
     let mut combined_summaries = String::new();
     for i in 0..3 {
         let day = user_day.current_date() - chrono::Duration::days(i);
         let display_day = day.format("%Y-%m-%d").to_string();
         let summary_key = format!("work_summary_{}", day.format("%Y_%m_%d"));
-        let summary = get_memory_or_init(client, user_id, &summary_key, "").await?;
+        let summary = prompt_memory_or_init(client, user_id, &summary_key, "").await?;
         if summary.trim().is_empty() {
             combined_summaries.push_str(&format!(
                 "### Daily Summary for {}\n(No summary logged for this day)\n\n",
@@ -2216,7 +2335,7 @@ async fn build_prompt_for_user(
 }
 
 async fn memory_section(
-    client: &tokio_postgres::Client,
+    client: &mut tokio_postgres::Client,
     user_id: &str,
     key: &'static str,
     label: &'static str,
@@ -2228,7 +2347,7 @@ async fn memory_section(
     Ok(MemorySection {
         key,
         label,
-        content: get_memory_or_init(client, user_id, key, default).await?,
+        content: prompt_memory_or_init(client, user_id, key, default).await?,
     })
 }
 
@@ -2240,11 +2359,19 @@ pub async fn build_context_report(
     model: &str,
 ) -> AppResult<PromptBuildReport> {
     let _ = distill_idle_if_due(pool, config, user_id).await?;
-    let client = pool.get().await?;
+    let mut client = pool.get().await?;
     let tools = get_tool_definitions();
     let tool_count = tools.as_array().map(|items| items.len()).unwrap_or(0);
-    let built_prompt =
-        build_prompt_for_user(&client, config, user_id, provider, model, tool_count, "").await?;
+    let built_prompt = build_prompt_for_user(
+        &mut client,
+        config,
+        user_id,
+        provider,
+        model,
+        tool_count,
+        "",
+    )
+    .await?;
     Ok(built_prompt.report)
 }
 
@@ -2258,6 +2385,24 @@ pub async fn build_context_report_for_test(
     build_context_report(pool, config, user_id, provider, model).await
 }
 
+async fn prompt_memory_or_init(
+    client: &mut tokio_postgres::Client,
+    user_id: &str,
+    key: &str,
+    default: &str,
+) -> AppResult<String> {
+    if let Some(content) = crate::memory::read_memory(client, user_id, key).await? {
+        return Ok(content);
+    }
+    let transaction = client.transaction().await?;
+    crate::db::lock_account(&transaction, user_id).await?;
+    // Another writer may have supplied the missing document while we waited.
+    let content = get_memory_or_init(&transaction, user_id, key, default).await?;
+    transaction.commit().await?;
+    Ok(content)
+}
+
+// The caller holds the account lock for the read, quota check and insert.
 async fn get_memory_or_init<C>(
     client: &C,
     user_id: &str,
@@ -2267,16 +2412,17 @@ async fn get_memory_or_init<C>(
 where
     C: GenericClient + Sync,
 {
-    let row = client
-        .query_opt(
-            "SELECT content FROM user_memories WHERE user_id = $1 AND memory_key = $2",
-            &[&user_id, &key],
-        )
-        .await?;
-
-    match row {
-        Some(row) => Ok(row.get("content")),
+    match crate::memory::read_memory(client, user_id, key).await? {
+        Some(content) => Ok(content),
         None => {
+            match crate::memory::validate_memory_write(client, user_id, key, default).await {
+                Ok(()) => {}
+                Err(AppError::BadRequest(reason)) => {
+                    warn!(%reason, "🔴 FALLBACK: memory initialization skipped - Reason: memory limit exceeded - Impact: using the default without persisting it");
+                    return Ok(default.to_owned());
+                }
+                Err(error) => return Err(error),
+            }
             let version = crate::memory::content_hash(default);
             client
                 .execute(
@@ -2366,51 +2512,42 @@ fn current_turn_context_for_prompt(now: DateTime<Utc>) -> String {
 }
 
 fn apply_patch(content: &str, patch: &str) -> Result<String, String> {
-    let search_marker = "<<<<<<< SEARCH";
-    let divider_marker = "=======";
-    let replace_marker = ">>>>>>> REPLACE";
-
-    let search_start = patch
-        .find(search_marker)
-        .ok_or("Patch error: Missing '<<<<<<< SEARCH' marker")?;
-    let divider_pos = patch
-        .find(divider_marker)
-        .ok_or("Patch error: Missing '=======' marker")?;
-    let replace_end = patch
-        .find(replace_marker)
-        .ok_or("Patch error: Missing '>>>>>>> REPLACE' marker")?;
-
-    if search_start >= divider_pos || divider_pos >= replace_end {
-        return Err("Patch error: Markers are in incorrect order".to_string());
+    let patch = patch.replace("\r\n", "\n");
+    let mut lines = patch.lines();
+    let mut blocks = [Vec::new(), Vec::new()];
+    if !lines.any(|line| line.trim() == "<<<<<<< SEARCH") {
+        return Err("Patch error: Missing '<<<<<<< SEARCH' marker".to_string());
     }
+    for (block, delimiter) in blocks.iter_mut().zip(["=======", ">>>>>>> REPLACE"]) {
+        loop {
+            let line = lines
+                .next()
+                .ok_or_else(|| format!("Patch error: Missing '{delimiter}' marker"))?;
+            match line.trim() {
+                marker if marker == delimiter => break,
+                "<<<<<<< SEARCH" | "=======" | ">>>>>>> REPLACE" => {
+                    return Err("Patch error: Unexpected marker".to_string());
+                }
+                _ => block.push(line),
+            }
+        }
+    }
+    if lines.any(|line| line.trim() == "<<<<<<< SEARCH") {
+        return Err("Patch error: Expected one SEARCH/REPLACE block".to_string());
+    }
+    let [search_normalized, replace_normalized] = blocks.map(|lines| lines.join("\n"));
 
-    let search_block = &patch[search_start + search_marker.len()..divider_pos];
-    let search_block_trimmed = search_block
-        .trim_start_matches('\n')
-        .trim_start_matches('\r')
-        .trim_end_matches('\n')
-        .trim_end_matches('\r');
-
-    let replace_block = &patch[divider_pos + divider_marker.len()..replace_end];
-    let replace_block_trimmed = replace_block
-        .trim_start_matches('\n')
-        .trim_start_matches('\r')
-        .trim_end_matches('\n')
-        .trim_end_matches('\r');
-
-    if search_block_trimmed.is_empty() {
+    if search_normalized.is_empty() {
         let mut new_content = content.to_string();
         if !new_content.ends_with('\n') && !new_content.is_empty() {
             new_content.push('\n');
         }
-        new_content.push_str(replace_block_trimmed);
+        new_content.push_str(&replace_normalized);
         new_content.push('\n');
         return Ok(new_content);
     }
 
     let content_normalized = content.replace("\r\n", "\n");
-    let search_normalized = search_block_trimmed.replace("\r\n", "\n");
-    let replace_normalized = replace_block_trimmed.replace("\r\n", "\n");
 
     if let Some(pos) = content_normalized.find(&search_normalized) {
         if content_normalized.rfind(&search_normalized) != Some(pos) {
@@ -2455,7 +2592,7 @@ fn upsert_runtime_state_query() -> &'static str {
         entered_at = CASE
             WHEN user_runtime_states.state = 'working'
                 AND EXCLUDED.state = 'working'
-                AND EXCLUDED.source_tool = 'extend_session'
+                AND EXCLUDED.source_tool = 'extend_session' AND $7
             THEN user_runtime_states.entered_at
             ELSE EXCLUDED.entered_at
         END,
@@ -2470,11 +2607,22 @@ pub(crate) async fn apply_runtime_event<C>(
     user_id: &str,
     state: &str,
     source_tool: &str,
-    mut metadata: Value,
+    metadata: Value,
 ) -> Result<String, String>
 where
     C: GenericClient + Sync,
 {
+    apply_runtime_transition(client, user_id, state, source_tool, metadata, false).await
+}
+
+async fn apply_runtime_transition<C: GenericClient + Sync>(
+    client: &C,
+    user_id: &str,
+    state: &str,
+    source_tool: &str,
+    mut metadata: Value,
+    extending_current_session: bool,
+) -> Result<String, String> {
     if let Err(err) = cancel_state_alarms(client, user_id).await {
         return Err(format!(
             "State transition failed while clearing alarms: {}",
@@ -2550,7 +2698,13 @@ where
             }
         }
         "sleeping" => {
+            let now = Utc::now();
             let minutes = metadata["wake_in_minutes"].as_i64().unwrap_or(480).max(1);
+            let deadline = metadata["target_wake_time"]
+                .as_str()
+                .and_then(|time| time.parse::<DateTime<Utc>>().ok())
+                .filter(|target| *target > now)
+                .unwrap_or_else(|| now + chrono::Duration::minutes(minutes));
             match schedule_alarm_series(
                 client,
                 user_id,
@@ -2559,7 +2713,7 @@ where
                     series_id: series_id.as_deref().expect("sleeping has an alarm series"),
                     generation,
                     id_prefix: "alarm_wake",
-                    first_fire_at: Utc::now() + chrono::Duration::minutes(minutes),
+                    first_fire_at: deadline,
                     window_minutes: 300,
                     normal_title: "Wake Up Alarm",
                     loud_title: "WAKE UP ESCALATION",
@@ -2612,6 +2766,7 @@ where
                 &metadata_text,
                 &generation,
                 &series_id,
+                &extending_current_session,
             ],
         )
         .await
@@ -2650,7 +2805,7 @@ async fn schedule_alarm_series<C>(
     client: &C,
     user_id: &str,
     spec: AlarmSeriesSpec<'_>,
-) -> Result<i64, tokio_postgres::Error>
+) -> AppResult<i64>
 where
     C: GenericClient + Sync,
 {
@@ -2767,6 +2922,32 @@ async fn execute_tool_batch_atomically(
             let outcome = match decoded {
                 PreparedBatchTool::ReadOnly(outcome) => outcome,
                 PreparedBatchTool::Mutating(decoded) => {
+                    if matches!(
+                        &decoded,
+                        ToolInput::EndSession(_) | ToolInput::ExtendSession(_)
+                    ) {
+                        // A reclaimed batch must never act on a session started after
+                        // its assistant message. A start in this transaction is valid.
+                        crate::db::lock_account(&transaction, user_id).await?;
+                        let replaced = transaction
+                            .query_opt(
+                                "SELECT 1 FROM user_runtime_states
+                                 WHERE user_id = $1 AND state = 'working'
+                                   AND entered_at <> now()
+                                   AND entered_at > (
+                                       SELECT max(created_at) FROM chat_messages
+                                       WHERE user_id = $1 AND turn_id = $2 AND role = 'assistant'
+                                         AND NOT is_visible AND tool_calls IS NOT NULL
+                                   ) FOR UPDATE",
+                                &[&user_id, &turn_id],
+                            )
+                            .await?;
+                        if replaced.is_some() {
+                            return Err(AppError::Conflict(
+                                "The work session changed after this action was requested".into(),
+                            ));
+                        }
+                    }
                     execute_decoded_tool(
                         &transaction,
                         config,
@@ -2779,7 +2960,7 @@ async fn execute_tool_batch_atomically(
             };
             if !outcome.is_success() {
                 let message = outcome.message().to_string();
-                error!(user_id, tool = %call.function.name, error = %message, "🔴 FALLBACK: coach tool batch failed - Reason: typed tool failure - Impact: every mutation in the provider batch was rolled back");
+                error!(user_id, tool = %call.function.name, "🔴 FALLBACK: coach tool batch failed - Reason: typed tool failure - Impact: every mutation in the provider batch was rolled back");
                 transaction.rollback().await?;
                 return Err(AppError::BadRequest(format!(
                     "Coach action failed: {message}"
@@ -2790,15 +2971,6 @@ async fn execute_tool_batch_atomically(
                 return Err(err);
             }
             save_tool_outcome(&transaction, turn_id, &call, &fingerprint, &outcome).await?;
-            persist_tool_protocol_message(
-                &transaction,
-                user_id,
-                turn_id,
-                &call,
-                &fingerprint,
-                &outcome,
-            )
-            .await?;
             enqueue_derived_effects(
                 &transaction,
                 turn_id,
@@ -2809,6 +2981,8 @@ async fn execute_tool_batch_atomically(
             .await?;
             outcome
         };
+        // Each pending call occurrence needs a protocol row, even on an outcome cache hit.
+        persist_tool_protocol_message(&transaction, user_id, turn_id, &call, &outcome).await?;
         current_curated = advance_curated_reply(
             current_curated,
             &call.function.name,
@@ -2845,13 +3019,12 @@ async fn persist_tool_protocol_message<C>(
     user_id: &str,
     turn_id: &str,
     call: &LlmToolCall,
-    fingerprint: &str,
     outcome: &ToolOutcome,
 ) -> AppResult<()>
 where
     C: GenericClient + Sync,
 {
-    let message_id = format!("tool-message:{turn_id}:{fingerprint}");
+    let message_id = Uuid::new_v4().to_string();
     let provider_content = outcome.provider_content();
     client
         .execute(
@@ -2896,7 +3069,22 @@ where
     };
     for effect_kind in effect_kinds {
         let outbox_id = derived_effect_id(turn_id, fingerprint, effect_kind);
-        let payload = json!({ "user_id": user_id, "trigger": "good_night" }).to_string();
+        let mut payload = json!({ "user_id": user_id, "trigger": "good_night" });
+        if *effect_kind == "nightly_distill" {
+            // Use the exact instant just logged by start_sleep, even across midnight.
+            let row = client.query_one(
+                "SELECT metadata->>'sleep_started_at' FROM user_runtime_states WHERE user_id=$1",
+                &[&user_id],
+            ).await?;
+            let started = row
+                .try_get::<_, &str>(0)?
+                .parse::<DateTime<Utc>>()
+                .map_err(|_| AppError::BadRequest("invalid sleep start".into()))?;
+            let day = user_day_for(client, user_id, started).await?;
+            payload["completed_date"] = json!(day.completed_date());
+            payload["timezone"] = json!(day.timezone().to_string());
+        }
+        let payload = payload.to_string();
         client
             .execute(
                 "INSERT INTO chat_effect_outbox (id, turn_id, effect_kind, payload)
@@ -2938,6 +3126,34 @@ async fn execute_memory_search(
             .join("\n");
         ToolOutcome::success(format!("Relevant memory found.\n{}", rendered))
     }
+}
+
+fn active_task_title(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let rest = line
+        .strip_prefix("- [")
+        .or_else(|| line.strip_prefix("* ["))?;
+    let (marker, raw) = rest.split_once(']')?;
+    if marker.trim().eq_ignore_ascii_case("x") {
+        return None;
+    }
+    let raw = raw.trim();
+    let mut title = raw.strip_prefix('-').unwrap_or(raw).trim();
+    if let Some((prefix, remainder)) = title.split_once('-') {
+        let prefix = prefix.trim().to_ascii_lowercase();
+        let duration = ["h", "m", "min", "mins", "minutes"]
+            .iter()
+            .find_map(|unit| prefix.strip_suffix(unit))
+            .is_some_and(|number| {
+                let number = number.trim();
+                number.chars().all(|c| c.is_ascii_digit() || c == '.')
+                    && number.parse::<f64>().is_ok()
+            });
+        if duration {
+            title = remainder.trim();
+        }
+    }
+    (!title.is_empty()).then_some(title)
 }
 
 fn active_sleep_target(ledger: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
@@ -3006,6 +3222,10 @@ where
             Ok(Some(row)) if row.get::<_, String>(0) == "working" => {
                 return ToolOutcome::failure("A work session is active. End it before switching.");
             }
+            Ok(Some(row)) if name == "end_vacation" && row.get::<_, String>(0) == "vacation" => {}
+            Ok(_) if name == "end_vacation" => {
+                return ToolOutcome::failure("There is no active vacation.");
+            }
             Err(error) => return ToolOutcome::failure(error.to_string()),
             _ => {}
         }
@@ -3034,31 +3254,13 @@ where
                 return ToolOutcome::failure("invalid file_path. Allowed: personality.md, user_profile.md, durable.md, longterm.md, shortterm.md, behavior.md, tasks.md, routine.md, sleep.md, achievements.md, miscellaneous_todo.md, coach_todo.txt, or YYYY-MM-DD_WorkLog.md / YYYY-MM-DD_Summary.md");
             };
 
-            let mut content = match get_memory_or_init(client, user_id, &db_key, "").await {
+            let Some(default) = default_memory_for_key(&db_key) else {
+                return ToolOutcome::failure("invalid memory key");
+            };
+            let content = match get_memory_or_init(client, user_id, &db_key, default).await {
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::failure(format!("Error reading memory: {}", err)),
             };
-
-            if content.is_empty() {
-                content = match db_key.as_str() {
-                    "personality" | "user_profile" | "durable" | "longterm" | "shortterm"
-                    | "behavior" | "tasks" | "routine" | "sleep" | "achievements"
-                    | "miscellaneous_todo" | "coach_todo" => {
-                        default_memory_for_key(&db_key).unwrap_or("").to_string()
-                    }
-                    _ => {
-                        if db_key.starts_with("work_log_") {
-                            DEFAULT_WORK_LOG.to_string()
-                        } else if db_key.starts_with("work_summary_") {
-                            DEFAULT_DAILY_SUMMARY.to_string()
-                        } else if db_key == "coach_todo" {
-                            DEFAULT_COACH_TODO.to_string()
-                        } else {
-                            DEFAULT_MISCELLANEOUS_TODO.to_string()
-                        }
-                    }
-                };
-            }
 
             match apply_patch(&content, patch) {
                 Ok(new_content) => {
@@ -3086,40 +3288,11 @@ where
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
 
-            let mut active_task_titles = Vec::new();
-            for line in tasks_text.lines() {
-                let line_trimmed = line.trim();
-                let mut rest = line_trimmed;
-                if rest.starts_with('-') || rest.starts_with('*') {
-                    rest = rest[1..].trim();
-                }
-                if rest.starts_with('[') {
-                    if let Some(close_idx) = rest.find(']') {
-                        let checked_part = rest[1..close_idx].trim().to_lowercase();
-                        if checked_part != "x" {
-                            let after_brackets = rest[close_idx + 1..].trim();
-                            let mut title = after_brackets;
-                            if let Some((prefix, remainder)) = after_brackets.split_once('-') {
-                                let prefix = prefix.trim().to_ascii_lowercase();
-                                let is_duration = ["h", "m", "min", "mins", "minutes"]
-                                    .iter()
-                                    .find_map(|unit| prefix.strip_suffix(unit))
-                                    .is_some_and(|number| {
-                                        let number = number.trim();
-                                        number.chars().all(|c| c.is_ascii_digit() || c == '.')
-                                            && number.parse::<f64>().is_ok()
-                                    });
-                                if prefix.is_empty() || is_duration {
-                                    title = remainder.trim();
-                                }
-                            }
-                            if !title.is_empty() {
-                                active_task_titles.push(title.to_lowercase());
-                            }
-                        }
-                    }
-                }
-            }
+            let active_task_titles = tasks_text
+                .lines()
+                .filter_map(active_task_title)
+                .map(str::to_lowercase)
+                .collect::<Vec<_>>();
 
             if !active_task_titles.is_empty() {
                 // A shared word is not an identifier. Match the planned title, ignoring case and spacing.
@@ -3282,13 +3455,19 @@ where
             if let Err(err) = save_memory(client, config, user_id, &db_key, &work).await {
                 return ToolOutcome::failure(err.to_string());
             }
-            let state_result =
-                match apply_runtime_event(client, user_id, "working", "extend_session", metadata)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(err) => return ToolOutcome::failure(err),
-                };
+            let state_result = match apply_runtime_transition(
+                client,
+                user_id,
+                "working",
+                "extend_session",
+                metadata,
+                true,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(err) => return ToolOutcome::failure(err),
+            };
             ToolOutcome::success(format!(
                 "Work session extended by {} minutes. {}",
                 extension_minutes, state_result
@@ -3348,6 +3527,9 @@ where
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
+            if !sleep.is_empty() && !sleep.ends_with('\n') {
+                sleep.push('\n');
+            }
             sleep.push_str(&format!(
                 "- sleep_start: estimated {} hours at {}\n",
                 est_hours, now
@@ -3390,6 +3572,9 @@ where
                 Ok(c) => c,
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
+            if !sleep.is_empty() && !sleep.ends_with('\n') {
+                sleep.push('\n');
+            }
             sleep.push_str(&format!(
                 "- wake_log: sleep quality {}/5 at {}\n",
                 sleep_quality, now
@@ -3502,9 +3687,10 @@ where
             };
             let override_what = input.override_what;
             let reasoning = input.reasoning;
-            let now = Utc::now().to_rfc3339();
+            let event_time = Utc::now();
+            let now = event_time.to_rfc3339();
 
-            let db_key = match user_day_for(client, user_id, Utc::now()).await {
+            let db_key = match user_day_for(client, user_id, event_time).await {
                 Ok(day) => day.weekly_override_key(),
                 Err(err) => return ToolOutcome::failure(err.to_string()),
             };
@@ -3536,7 +3722,12 @@ where
                 unreachable!("tool decoder returned a mismatched variant")
             };
             let source = input.source.as_deref().unwrap_or("user response");
-            let content = render_routine_categories(&input.categories, source);
+            let existing =
+                match get_memory_or_init(client, user_id, "routine", DEFAULT_ROUTINE).await {
+                    Ok(content) => content,
+                    Err(err) => return ToolOutcome::failure(err.to_string()),
+                };
+            let content = render_routine_categories(&existing, &input.categories, source);
             if let Err(err) = save_memory(client, config, user_id, "routine", &content).await {
                 return ToolOutcome::failure(format!("Error saving routine categories: {}", err));
             }
@@ -3549,8 +3740,12 @@ where
     }
 }
 
-fn render_routine_categories(categories: &[RoutineCategoryInput], source: &str) -> String {
-    let mut output = String::from(DEFAULT_ROUTINE);
+fn render_routine_categories(
+    existing: &str,
+    categories: &[RoutineCategoryInput],
+    source: &str,
+) -> String {
+    let mut output = crate::prompt::normalize_memory_content("routine", existing);
     let personalized_section = if categories.is_empty() {
         "- None yet. Add only recurring categories the user actually mentions.".to_string()
     } else {
@@ -3561,14 +3756,42 @@ fn render_routine_categories(categories: &[RoutineCategoryInput], source: &str) 
             .join("\n")
     };
 
-    output = output.replace(
-        "- None yet. Add only recurring categories the user actually mentions.",
-        &personalized_section,
+    let source = format!(
+        "- Last updated from: {}",
+        compact_routine_field(source, 220)
     );
-    output.push_str("\n## Source\n");
-    output.push_str("- Last updated from: ");
-    output.push_str(&compact_routine_field(source, 220));
-    output.push('\n');
+    for (heading, body) in [
+        ("## Personalized Categories", personalized_section),
+        ("## Source", source),
+    ] {
+        let mut offset = 0;
+        let mut section = None;
+        for line in output.split_inclusive('\n') {
+            if line.trim() == heading {
+                let start = offset + line.len();
+                let end = output[start..]
+                    .split_inclusive('\n')
+                    .take_while(|line| !line.trim_start().starts_with('#'))
+                    .fold(start, |pos, line| pos + line.len());
+                section = Some(offset..end);
+                break;
+            }
+            offset += line.len();
+        }
+        let replacement = format!("{heading}\n{body}\n");
+        if let Some(range) = section {
+            let separator = if range.end == output.len() { "" } else { "\n" };
+            output.replace_range(range, &format!("{replacement}{separator}"));
+        } else {
+            if !output.is_empty() {
+                if !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                output.push('\n');
+            }
+            output.push_str(&replacement);
+        }
+    }
     output
 }
 
@@ -3888,6 +4111,48 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL test database with the current schema"]
+    async fn defaults_fit_exactly_or_remain_in_memory_at_quota() -> anyhow::Result<()> {
+        let url = std::env::var("ANTIROT_MIGRATION_TEST_DATABASE_URL")?;
+        let pool = crate::db::create_pool(&url).await?;
+        let mut client = pool.get().await?;
+        let transaction = client.transaction().await?;
+        let user = Uuid::new_v4().to_string();
+        transaction
+            .execute(
+                "INSERT INTO users (id,email) VALUES ($1,$2)",
+                &[&user, &format!("{user}@test.invalid")],
+            )
+            .await?;
+        crate::db::lock_account(&*transaction, &user).await?;
+        transaction
+            .execute(
+                "INSERT INTO user_memories (user_id,memory_key,content,content_version)
+             SELECT $1, 'fixture_' || i, repeat('x', 100000 - (i=1)::int), 'v1'
+             FROM generate_series(1,10) AS series(i)",
+                &[&user],
+            )
+            .await?;
+        for key in ["tasks", "sleep"] {
+            assert_eq!(
+                get_memory_or_init(&*transaction, &user, key, "界").await?,
+                "界"
+            );
+        }
+        assert_eq!(
+            crate::memory::read_memory(&*transaction, &user, "tasks")
+                .await?
+                .as_deref(),
+            Some("界")
+        );
+        assert!(crate::memory::read_memory(&*transaction, &user, "sleep")
+            .await?
+            .is_none());
+        transaction.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     #[ignore = "requires disposable PostgreSQL in DATABASE_URL and test admin/device tokens"]
     async fn session_actions_preserve_deadlines_and_reject_stale_transitions() -> anyhow::Result<()>
     {
@@ -3947,9 +4212,25 @@ mod tests {
             assert!(!result.0, "{name} replaced work: {result:?}");
             assert_eq!(alarm().await, first);
         }
+        let old_generation: i64 = client
+            .query_one(
+                "SELECT alarm_generation FROM user_runtime_states WHERE user_id=$1",
+                &[&user],
+            )
+            .await?
+            .get(0);
         let (a, b) = tokio::join!(extend(), extend());
         assert!(a.0 && b.0, "both extensions must commit: {a:?} {b:?}");
         assert_eq!(alarm().await, first + chrono::Duration::minutes(10));
+        let generations = client
+            .query_one(
+                "SELECT max(generation), bool_and(status='cancelled') FILTER (WHERE generation=$2)
+             FROM alarms WHERE device_id=$1",
+                &[&user, &old_generation],
+            )
+            .await?;
+        assert_eq!(generations.get::<_, i64>(0), old_generation + 2);
+        assert!(generations.get::<_, bool>(1));
         let row = client.query_one("select metadata->>'task_id', metadata->>'estimated_minutes' from user_runtime_states where user_id=$1", &[&user]).await?;
         assert_eq!(row.get::<_, String>(0), "Review the proposal");
         assert_eq!(row.get::<_, String>(1), "40");
@@ -3968,16 +4249,58 @@ mod tests {
         assert!(log.contains("80% task: Review the proposal at "));
         assert!(!end().await.0);
         assert!(!extend().await.0);
+        let TurnClaim::Acquired {
+            turn_id,
+            lease_token,
+        } = claim_chat_turn(&pool, &user, "Extend by five", None).await?
+        else {
+            unreachable!();
+        };
+        let mut pending = persisted_batch_messages(&[]);
+        let calls = pending[0].tool_calls.as_mut().unwrap();
+        calls.truncate(1);
+        calls[0].function.name = "extend_session".into();
+        calls[0].function.arguments = r#"{"extension_minutes":5}"#.into();
+        client
+            .execute(
+                "INSERT INTO chat_messages (id,user_id,turn_id,role,is_visible,tool_calls)
+             VALUES ($1,$2,$1,'assistant',false,$3::text::jsonb)",
+                &[&turn_id, &user, &serde_json::to_string(calls)?],
+            )
+            .await?;
         assert!(start("2026 - Annual plan").await.0);
+        let replacement = alarm().await;
+        let mut worker = pool.get().await?;
+        let result = recover_incomplete_tool_batch(
+            &mut worker,
+            &config,
+            &user,
+            "Extend by five",
+            &turn_id,
+            &lease_token,
+            &mut pending,
+        )
+        .await;
+        drop(worker);
+        assert!(
+            matches!(result, Err(AppError::Conflict(message)) if message.contains("session changed"))
+        );
+        assert_eq!(alarm().await, replacement);
+        fail_chat_turn(&pool, &turn_id, &lease_token).await;
         assert!(end().await.0);
         assert!(run("start_break", json!({"duration_minutes":12})).await.0);
         let break_end = alarm().await;
+        assert!(!run("end_vacation", json!({})).await.0);
         assert!(!extend().await.0);
         assert_eq!(alarm().await, break_end);
+        crate::memory::save_memory_canonical(&**client, &user, "sleep", "notes").await?;
         assert!(run("start_sleep", json!({"estimated_hours":7.25})).await.0);
         let wake = alarm().await;
         assert!(run("wake_up_alarm", json!({})).await.0);
         assert!((alarm().await - wake).num_seconds().abs() < 5);
+        let target = DateTime::<Utc>::from_timestamp(Utc::now().timestamp() + 91, 0).unwrap();
+        assert!(run("wake_up_alarm", json!({"wake_time":target})).await.0);
+        assert_eq!(alarm().await, target);
         Ok(())
     }
 
@@ -4058,7 +4381,7 @@ mod tests {
             name: None,
         }];
 
-        assert!(recover_incomplete_tool_batch(
+        let error = recover_incomplete_tool_batch(
             &mut client,
             &config,
             &user_id,
@@ -4068,18 +4391,200 @@ mod tests {
             &mut messages,
         )
         .await
-        .is_err());
-        assert!(client
-            .query_opt(
-                "SELECT 1 FROM user_memories WHERE user_id=$1 AND memory_key='behavior'",
-                &[&user_id],
+        .unwrap_err();
+        assert!(matches!(error, AppError::BadRequest(ref message)
+            if message.contains("Exact search block match not found")));
+
+        let mut call = messages[0].tool_calls.as_ref().unwrap()[0].clone();
+        let execute = |failure_injection| AtomicToolExecution {
+            config: &config,
+            user_id: &user_id,
+            user_message: "Recover a two-tool response",
+            turn_id: &turn_id,
+            lease_token: &lease_token,
+            failure_injection,
+        };
+        let injected = execute_tool_batch_atomically(
+            &mut client,
+            vec![(
+                call.clone(),
+                decode_tool_input("patch_file", &call.function.arguments).unwrap(),
+            )],
+            execute(AtomicFailureInjection::AfterCanonicalBeforeOutcome),
+        )
+        .await
+        .unwrap_err();
+        assert!(injected
+            .to_string()
+            .contains("between canonical effect and tool outcome"));
+        let rolled_back: bool = client
+            .query_one(
+                "SELECT NOT EXISTS (SELECT FROM user_memories WHERE user_id=$1)
+                    AND NOT EXISTS (SELECT FROM memory_index_jobs WHERE user_id=$1)
+                    AND NOT EXISTS (SELECT FROM chat_tool_outcomes WHERE turn_id=$2)
+                    AND NOT EXISTS (SELECT FROM chat_effect_outbox WHERE turn_id=$2)
+                    AND NOT EXISTS (SELECT FROM chat_messages WHERE turn_id=$2 AND role='tool')",
+                &[&user_id, &turn_id],
             )
             .await?
-            .is_none());
+            .get(0);
+        assert!(rolled_back);
+
+        // Two assistant rounds request the same append. Answer both, commit it once.
+        call.function.arguments = json!({
+            "file_path": "coach_todo.txt",
+            "patch": "<<<<<<< SEARCH\n=======\nask tomorrow\n>>>>>>> REPLACE"
+        })
+        .to_string();
+        crate::memory::save_memory_canonical(&**client, &user_id, "coach_todo", "").await?;
+        for _ in 0..2 {
+            let decoded = decode_tool_input("patch_file", &call.function.arguments).unwrap();
+            execute_tool_batch_atomically(
+                &mut client,
+                vec![(call.clone(), decoded)],
+                execute(AtomicFailureInjection::None),
+            )
+            .await?;
+        }
+        let row = client
+            .query_one(
+                "SELECT content,
+                (SELECT count(*) FROM chat_tool_outcomes WHERE turn_id=$2),
+                (SELECT count(*) FROM chat_effect_outbox WHERE turn_id=$2),
+                (SELECT count(*) FROM chat_messages WHERE turn_id=$2 AND role='tool')
+             FROM user_memories WHERE user_id=$1 AND memory_key='coach_todo'",
+                &[&user_id, &turn_id],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), "ask tomorrow\n");
+        assert_eq!(row.get::<_, i64>(1), 1);
+        assert_eq!(row.get::<_, i64>(2), 1);
+        assert_eq!(row.get::<_, i64>(3), 2);
+
+        assert!(matches!(
+            complete_chat_turn(&pool, &user_id, &turn_id, "stale", "wrong").await,
+            Err(AppError::Conflict(_))
+        ));
+        client
+            .execute(
+                "UPDATE chat_turns SET lease_expires_at=now() WHERE id=$1",
+                &[&turn_id],
+            )
+            .await?;
+        assert!(matches!(
+            complete_chat_turn(&pool, &user_id, &turn_id, &lease_token, "expired").await,
+            Err(AppError::Conflict(_))
+        ));
+        client
+            .execute(
+                "UPDATE chat_turns SET lease_expires_at=now()+interval '1 minute' WHERE id=$1",
+                &[&turn_id],
+            )
+            .await?;
+        complete_chat_turn(&pool, &user_id, &turn_id, &lease_token, "done").await?;
+        assert!(
+            complete_chat_turn(&pool, &user_id, &turn_id, &lease_token, "again")
+                .await
+                .is_err()
+        );
+        let visible = client.query(
+            "SELECT content FROM chat_messages WHERE turn_id=$1 AND role='assistant' AND is_visible",
+            &[&turn_id],
+        ).await?;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].get::<_, String>(0), "done");
+        // An existing uppercase mobile ID must replay under a compact spelling.
+        let legacy_id = Uuid::new_v4();
+        client
+            .execute(
+                "UPDATE chat_turns SET request_id=$1 WHERE id=$2",
+                &[&legacy_id.to_string().to_uppercase(), &turn_id],
+            )
+            .await?;
+        let compact = legacy_id.simple().to_string();
+        assert!(matches!(
+            claim_chat_turn(&pool, &user_id, "Recover a two-tool response", Some(&compact)).await?,
+            TurnClaim::Completed { reply } if reply == "done"
+        ));
+        assert!(matches!(
+            claim_chat_turn(&pool, &user_id, "changed", Some(&compact)).await,
+            Err(AppError::Conflict(_))
+        ));
         client
             .execute("DELETE FROM users WHERE id=$1", &[&user_id])
             .await?;
         Ok(())
+    }
+
+    #[test]
+    fn patch_crlf_append_and_replace() {
+        let patch = "<<<<<<< SEARCH\r\n=======\r\nentry\r\n>>>>>>> REPLACE";
+        assert_eq!(apply_patch("notes", patch).unwrap(), "notes\nentry\n");
+        let patch = "<<<<<<< SEARCH\r\none\r\ntwo\r\n=======\r\nthree\r\n>>>>>>> REPLACE";
+        assert_eq!(apply_patch("one\r\ntwo", patch).unwrap(), "three");
+    }
+
+    #[test]
+    fn patch_preserves_boundary_lines_and_inline_separators() {
+        let patch = "<<<<<<< SEARCH\n\nold ======= text\n\n=======\n\nnew\n\n>>>>>>> REPLACE";
+        assert_eq!(
+            apply_patch("a\nold ======= text\nb", patch).unwrap(),
+            "a\nnew\nb"
+        );
+        assert!(apply_patch("old ======= text", patch).is_err());
+    }
+
+    #[test]
+    fn patch_rejects_partial_multi_block_success() {
+        let block = "<<<<<<< SEARCH\n=======\nentry\n>>>>>>> REPLACE";
+        assert!(apply_patch("", &format!("{block}\n{block}")).is_err());
+    }
+
+    #[test]
+    fn patch_keeps_empty_search_and_ambiguous_match_contracts() {
+        let patch = "<<<<<<< SEARCH\n\n=======\nentry\n>>>>>>> REPLACE";
+        assert_eq!(apply_patch("", patch).unwrap(), "entry\n");
+        assert!(apply_patch("xx", "<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE").is_err());
+    }
+
+    #[test]
+    fn reply_validation_handles_colon_headings() {
+        assert!(final_reply(None, Some("Analysis:\ninternal")).is_err());
+        assert_eq!(
+            final_reply(Some("done"), Some("Analysis:\ninternal")).unwrap(),
+            "done"
+        );
+        assert_eq!(
+            validated_model_reply("### Reasoning Summary:\ninternal\n---\nAnswer").unwrap(),
+            "Answer"
+        );
+        assert_eq!(
+            validated_model_reply("Analysis: next task").unwrap(),
+            "Analysis: next task"
+        );
+    }
+
+    #[test]
+    fn task_title_matches_native_checkbox_and_duration_rules() {
+        assert_eq!(active_task_title("[note] pending"), None);
+        assert_eq!(active_task_title("- [x] finished"), None);
+        assert_eq!(active_task_title("* [ ] - 25 min - Review"), Some("Review"));
+        assert_eq!(active_task_title("- [ ] 1.5h - Review"), Some("Review"));
+        assert_eq!(active_task_title("- [ ] 2026 - Plan"), Some("2026 - Plan"));
+    }
+
+    #[test]
+    fn routine_edits_preserve_custom_sections_across_updates() {
+        let existing =
+            "# Routine\n## Rules\nCustom rule\n## Personalized Categories\n- old\n## Notes\nKeep\n";
+        let once = render_routine_categories(existing, &[], "first");
+        let twice = render_routine_categories(&once, &[], "second");
+        assert!(twice.contains("## Rules\nCustom rule\n"));
+        assert!(twice.contains("## Notes\nKeep\n"));
+        assert!(!twice.contains("- old"));
+        assert!(!twice.contains("first"));
+        assert_eq!(twice.matches("## Source").count(), 1);
+        assert!(twice.contains("Last updated from: second"));
     }
 
     #[test]
@@ -4125,6 +4630,31 @@ mod tests {
     #[test]
     fn alarm_wake_drain_covers_all_supported_user_devices() {
         const { assert!(MAX_ALARM_WAKE_DRAIN >= 20) };
+    }
+
+    #[test]
+    fn tool_calls_require_distinct_ids_and_function_type() {
+        let mut calls = persisted_batch_messages(&[]).remove(0).tool_calls.unwrap();
+        assert!(decode_tool_batch(&calls).is_ok());
+        calls[1].id = calls[0].id.clone();
+        assert!(decode_tool_batch(&calls).is_err());
+        calls[1].id = " ".into();
+        assert!(decode_tool_batch(&calls).is_err());
+        calls[1].id = "other".into();
+        calls[1].r#type = "other".into();
+        assert!(decode_tool_batch(&calls).is_err());
+    }
+
+    #[test]
+    fn tool_arguments_require_objects_and_renderable_categories() {
+        assert!(decode_tool_input("end_session", "[10,80]").is_err());
+        assert!(decode_tool_input("end_vacation", "[]").is_err());
+        for args in [
+            r#"{"categories":[["Study","Read",null,null]]}"#,
+            r#"{"categories":[{"name":"---","description":"Read"}]}"#,
+        ] {
+            assert!(decode_tool_input("set_routine_categories", args).is_err());
+        }
     }
 
     #[test]
@@ -4243,6 +4773,21 @@ mod tests {
     }
 
     #[test]
+    fn replay_spellings_cover_legacy_mobile_and_web_uuids() {
+        let canonical = "550e8400-e29b-41d4-a716-446655440000";
+        let aliases = request_id_spellings(Uuid::parse_str(canonical).unwrap());
+        for value in [
+            canonical.to_uppercase(),
+            canonical.replace('-', ""),
+            format!("{{{canonical}}}"),
+            format!("urn:uuid:{canonical}"),
+        ] {
+            assert!(aliases.contains(&value.to_lowercase()));
+            assert_eq!(Uuid::parse_str(&value).unwrap().to_string(), canonical);
+        }
+    }
+
+    #[test]
     fn request_id_reuse_with_different_message_hash_is_rejected() {
         assert!(validate_request_hash("stored-hash", "different-hash").is_err());
         assert!(validate_request_hash("same-hash", "same-hash").is_ok());
@@ -4277,7 +4822,8 @@ mod tests {
             renew_turn_query(),
             tool_fence_query(),
         ] {
-            assert!(query.contains("lease_token"), "{query}");
+            assert!(query.contains("lease_token = $2"), "{query}");
+            assert!(query.contains("lease_expires_at > now()"), "{query}");
             assert!(query.contains("status = 'processing'"), "{query}");
         }
     }
@@ -4322,8 +4868,8 @@ mod tests {
                 id: "call-b".to_string(),
                 r#type: "function".to_string(),
                 function: LlmFunctionCall {
-                    name: "end_session".to_string(),
-                    arguments: r#"{"actual_minutes":12,"productive_level":80}"#.to_string(),
+                    name: "log_override".to_string(),
+                    arguments: r#"{"override_what":"break","reasoning":"travel"}"#.to_string(),
                 },
                 extra_content: None,
             },
@@ -4371,7 +4917,7 @@ mod tests {
             content: Some(r#"{"ok":true}"#.to_string()),
             tool_calls: None,
             tool_call_id: Some("call-b".to_string()),
-            name: Some("end_session".to_string()),
+            name: Some("log_override".to_string()),
         });
         assert!(incomplete_tool_batch(&messages).is_none());
     }
@@ -4381,6 +4927,24 @@ mod tests {
         let first = derived_effect_id("turn", "fingerprint-a", "memory_reindex");
         let second = derived_effect_id("turn", "fingerprint-b", "memory_reindex");
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn bedtime_retry_preserves_local_day_and_rejects_partial_targets() {
+        let start = "2026-12-31T18:29:59Z".parse::<DateTime<Utc>>().unwrap();
+        let day = crate::memory::UserDay::new("Asia/Kolkata", start).unwrap();
+        let date = day.completed_date().to_string();
+        let zone = day.timezone().to_string();
+        let target = bedtime_target(Some(&date), Some(&zone)).unwrap().unwrap();
+        assert_eq!(target.0.to_string(), "2026-12-30");
+        assert_eq!(target.1, day.timezone());
+        let retry =
+            crate::memory::UserDay::new("Asia/Kolkata", start + chrono::Duration::seconds(2))
+                .unwrap();
+        assert_ne!(target.0, retry.completed_date());
+        assert!(bedtime_target(None, None).unwrap().is_none());
+        assert!(bedtime_target(Some(&date), None).is_err());
+        assert!(bedtime_target(Some("2026-02-30"), Some(&zone)).is_err());
     }
 
     #[test]
@@ -4412,7 +4976,7 @@ mod tests {
         );
         assert_eq!(after_non_curated, curated);
         assert_eq!(
-            recovered_visible_reply(after_non_curated, "provider final"),
+            final_reply(after_non_curated.as_deref(), Some("Analysis:\ninternal")).unwrap(),
             curated.expect("first batch established curated reply")
         );
     }
@@ -4573,7 +5137,7 @@ mod tests {
             "end_session",
             &ToolOutcome::success("Session ended."),
             "End the session. Actual productive time was 18 minutes.",
-            "{}",
+            r#"{"actual_minutes":18,"productive_level":80}"#,
         );
         assert!(!done.to_lowercase().contains("logged"), "{done}");
         assert!(!done.to_lowercase().contains("closed"), "{done}");
@@ -4615,9 +5179,9 @@ mod tests {
                 "end_session",
                 &ToolOutcome::success("Work session ended."),
                 "Done.",
-                r#"{"actual_minutes":0,"productive_level":100}"#
+                r#"{"actual_minutes":18,"productive_level":80}"#
             ),
-            "How many minutes were actually productive? I am not ending this on a zero-minute shrug; give me the raw proof."
+            "That round is done. Choose the next move now: another focused run, a real break, sleep, or a plan update."
         );
     }
 
@@ -4678,6 +5242,7 @@ mod tests {
     #[test]
     fn routine_category_tool_renders_personalized_categories() {
         let rendered = render_routine_categories(
+            DEFAULT_ROUTINE,
             &[RoutineCategoryInput {
                 name: "Gym".to_string(),
                 description: "Daily training block.".to_string(),

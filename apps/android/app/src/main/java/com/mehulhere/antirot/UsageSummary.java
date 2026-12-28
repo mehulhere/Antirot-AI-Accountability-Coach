@@ -11,7 +11,12 @@ public class UsageSummary {
         this.permissionGranted = permissionGranted;
     }
 
+    static UsageSummary unavailable() {
+        return new UsageSummary(0, -1, true);
+    }
+
     public String format() {
+        if (appCount < 0) return "Usage statistics are unavailable.";
         if (!permissionGranted) {
             return "Usage access is not granted.";
         }

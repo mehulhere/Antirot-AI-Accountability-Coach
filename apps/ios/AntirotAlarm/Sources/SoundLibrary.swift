@@ -24,11 +24,20 @@ enum SoundLibrary {
         let soundsDirectory = try soundsDirectory()
         let destinationName = "antirot-selected.\(fileExtension)"
         let destinationURL = soundsDirectory.appendingPathComponent(destinationName)
-        if FileManager.default.fileExists(atPath: destinationURL.path) {
-            try FileManager.default.removeItem(at: destinationURL)
-        }
-        try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+        try installSound(from: sourceURL, to: destinationURL)
         return destinationName
+    }
+
+    static func installSound(from source: URL, to destination: URL) throws {
+        let files = FileManager.default
+        let staged = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: staged) }
+        try files.copyItem(at: source, to: staged)
+        if files.fileExists(atPath: destination.path) {
+            _ = try files.replaceItemAt(destination, withItemAt: staged)
+        } else {
+            try files.moveItem(at: staged, to: destination)
+        }
     }
 
     static func isSupportedNotificationSoundExtension(_ fileExtension: String) -> Bool {

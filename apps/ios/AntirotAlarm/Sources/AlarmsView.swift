@@ -11,26 +11,31 @@ struct AlarmsView: View {
             CinematicKicker(title: "Alarms", icon: "bell", tint: .arSky)
 
             // Upcoming alarms
-            if alarmCenter.scheduledAlarms.isEmpty {
-                Text("No pending alarms")
-                    .font(.subheadline)
-                    .foregroundStyle(.arTextMuted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 18)
-                    .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(alarmCenter.scheduledAlarms.enumerated()), id: \.element.id) { index, alarm in
-                        alarmRow(alarm)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let upcoming = alarmCenter.scheduledAlarms.filter {
+                    $0.fireAt > context.date && ($0.expiresAt ?? .distantFuture) > context.date
+                }
+                if upcoming.isEmpty {
+                    Text("No pending alarms")
+                        .font(.subheadline)
+                        .foregroundStyle(.arTextMuted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 18)
+                        .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(upcoming.enumerated()), id: \.element.id) { index, alarm in
+                            alarmRow(alarm)
 
-                        if index < alarmCenter.scheduledAlarms.count - 1 {
-                            SectionDivider()
-                                .padding(.leading, 30)
+                            if index < upcoming.count - 1 {
+                                SectionDivider()
+                                    .padding(.leading, 30)
+                            }
                         }
                     }
+                    .overlay(alignment: .top) { Rectangle().fill(Color.arBorder).frame(height: 1) }
+                    .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
                 }
-                .overlay(alignment: .top) { Rectangle().fill(Color.arBorder).frame(height: 1) }
-                .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
             }
 
             // Sound config — single row
@@ -82,6 +87,10 @@ struct AlarmsView: View {
             }
             .buttonStyle(.plain)
             .overlay(alignment: .bottom) { Rectangle().fill(Color.arBorder).frame(height: 1) }
+
+            Text(alarmCenter.lastMessage)
+                .font(.footnote)
+                .foregroundStyle(.arTextSecondary)
         }
         .fileImporter(isPresented: $isImportingSound, allowedContentTypes: [.audio]) { result in
             switch result {

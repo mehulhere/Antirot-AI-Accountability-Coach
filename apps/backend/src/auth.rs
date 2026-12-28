@@ -66,7 +66,7 @@ pub async fn require_device_auth_for(
     }
 
     if validated_session_from_headers(headers, config, pool)
-        .await
+        .await?
         .is_some_and(|claims| claims.device_id == device_id)
     {
         Ok(())
@@ -129,7 +129,7 @@ pub async fn get_user_id_from_auth(
         }
     }
 
-    if let Some(claims) = validated_session_from_headers(headers, config, pool).await {
+    if let Some(claims) = validated_session_from_headers(headers, config, pool).await? {
         return Ok(claims.sub);
     }
 
@@ -190,19 +190,27 @@ pub async fn validated_session_from_headers(
     headers: &HeaderMap,
     config: &Config,
     pool: &Pool,
-) -> Option<SessionClaims> {
-    let claims = session_from_headers(headers, config)?;
-    let client = pool.get().await.ok()?;
+) -> AppResult<Option<SessionClaims>> {
+    validate_session_claims(pool, session_from_headers(headers, config)).await
+}
+
+async fn validate_session_claims(
+    pool: &Pool,
+    claims: Option<SessionClaims>,
+) -> AppResult<Option<SessionClaims>> {
+    let Some(claims) = claims else {
+        return Ok(None);
+    };
+    let client = pool.get().await?;
     let valid = client
         .query_opt(
             "SELECT 1 FROM devices
              WHERE device_id=$1 AND user_id=$2 AND session_version=$3",
             &[&claims.device_id, &claims.sub, &claims.ver],
         )
-        .await
-        .ok()?
+        .await?
         .is_some();
-    valid.then_some(claims)
+    Ok(valid.then_some(claims))
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<&str> {
@@ -212,4 +220,35 @@ fn session_cookie(headers: &HeaderMap) -> Option<&str> {
         let (name, token) = trimmed.split_once('=')?;
         (name == SESSION_COOKIE_NAME).then_some(token.trim())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_lookup_distinguishes_missing_cookie_from_unavailable_pool() {
+        let manager =
+            deadpool_postgres::Manager::new(tokio_postgres::Config::new(), tokio_postgres::NoTls);
+        let pool = Pool::builder(manager).build().unwrap();
+        pool.close();
+        assert!(validate_session_claims(&pool, None)
+            .await
+            .unwrap()
+            .is_none());
+        let claims = SessionClaims {
+            sub: "synthetic".into(),
+            device_id: "test-device".into(),
+            ver: 1,
+            jti: "test".into(),
+            iat: 1,
+            iss: SESSION_ISSUER.into(),
+            aud: SESSION_AUDIENCE.into(),
+            exp: 2,
+        };
+        assert!(matches!(
+            validate_session_claims(&pool, Some(claims)).await,
+            Err(AppError::Pool(_))
+        ));
+    }
 }

@@ -23,7 +23,8 @@ use crate::alarm::{persist_alarm, AlarmWrite};
 use crate::auth::{
     constant_time_eq, expired_session_cookie_header, get_user_id_from_auth,
     is_legacy_device_bootstrap, issue_session_jwt, require_admin_auth, require_device_auth_for,
-    session_cookie_header, token_hash, validated_session_from_headers, SESSION_DAYS,
+    session_cookie_header, session_from_headers, token_hash, validated_session_from_headers,
+    SESSION_DAYS,
 };
 use crate::error::{AppError, AppResult};
 use crate::llm::{
@@ -37,7 +38,7 @@ use crate::memory::{
 };
 use crate::memory::{
     distill_date_for_test, run_memory_activation_race_probe, run_memory_db_invariant_probe,
-    save_memory_canonical, save_memory_indexed, sleep_metrics_report, user_day_for,
+    save_memory_canonical, sleep_metrics_report, user_day_for,
 };
 use crate::models::{
     AlarmActionRequest, AlarmActionResponse, AlarmCancellationTombstone, AlarmJob, AlarmKind,
@@ -292,8 +293,16 @@ async fn save_onboarding_profile(
     if updated != 1 {
         return Err(AppError::NotFound);
     }
-    let profile = format!(
-        "# User Profile\n\n- Name: {name}\n- Preferred address: {name}\n- Timezone: {timezone}\n\n## Notes\n- Learn the user over time without building a creepy dossier.\n"
+    let existing = transaction
+        .query_opt(
+            "SELECT content FROM user_memories WHERE user_id=$1 AND memory_key='user_profile'",
+            &[&user_id],
+        )
+        .await?;
+    let profile = onboarding_profile(
+        existing.as_ref().map(|row| row.get("content")),
+        &name,
+        &timezone,
     );
     save_memory_canonical(&*transaction, &user_id, "user_profile", &profile).await?;
     transaction.commit().await?;
@@ -303,6 +312,51 @@ async fn save_onboarding_profile(
         timezone,
         reply: FIRST_ONBOARDING_REPLY.to_string(),
     }))
+}
+
+fn onboarding_profile(existing: Option<&str>, name: &str, timezone: &str) -> String {
+    let mut profile = existing
+        .unwrap_or(crate::prompt::DEFAULT_USER_PROFILE)
+        .to_string();
+    // Only edit the profile header. A learned form of address can differ from the name.
+    let previous_name = profile
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .find_map(|line| line.strip_prefix("- Name:"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    for (field, value) in [
+        ("- Name:", name),
+        ("- Preferred address:", name),
+        ("- Timezone:", timezone),
+    ] {
+        let mut offset = 0;
+        for line in profile.split_inclusive('\n') {
+            if line.starts_with("## ") || line.starts_with(field) {
+                break;
+            }
+            offset += line.len();
+        }
+        let line = profile[offset..].lines().next().unwrap_or_default();
+        if let Some(old) = line.strip_prefix(field) {
+            if field == "- Preferred address:"
+                && !old.trim().is_empty()
+                && old.trim() != previous_name
+            {
+                continue;
+            }
+            profile.replace_range(offset..offset + line.len(), &format!("{field} {value}"));
+        } else {
+            let separator = if offset > 0 && !profile[..offset].ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            profile.insert_str(offset, &format!("{separator}{field} {value}\n"));
+        }
+    }
+    profile
 }
 
 fn current_time_ist(now: DateTime<Utc>) -> String {
@@ -330,7 +384,8 @@ async fn auth_google(
 
     let profile =
         verify_google_id_token(&request.id_token, &state.config.google_allowed_client_ids).await?;
-    let client = state.pool.get().await?;
+    let mut connection = state.pool.get().await?;
+    let client = connection.transaction().await?;
     let fallback_user_id = Uuid::new_v4().to_string();
     let existing_user = client
         .query_opt(
@@ -346,7 +401,7 @@ async fn auth_google(
         let user_id: String = existing_user.get("user_id");
         client
             .execute(
-                "UPDATE users SET email=$2, display_name=$3, avatar_url=$4, updated_at=now()
+                "UPDATE users SET email=$2, display_name=COALESCE(display_name, $3), avatar_url=$4, updated_at=now()
                  WHERE id=$1",
                 &[&user_id, &profile.email, &profile.name, &profile.picture],
             )
@@ -451,6 +506,7 @@ async fn auth_google(
         return Err(AppError::Unauthorized);
     };
     let session_version: i64 = device_row.get("session_version");
+    client.commit().await?;
 
     info!(
         device_id = %request.device_id,
@@ -489,7 +545,8 @@ async fn auth_session(
     headers: HeaderMap,
     Json(request): Json<SessionRequest>,
 ) -> AppResult<impl IntoResponse> {
-    if let Some(claims) = validated_session_from_headers(&headers, &state.config, &state.pool).await
+    if let Some(claims) =
+        validated_session_from_headers(&headers, &state.config, &state.pool).await?
     {
         let session_jwt =
             issue_session_jwt(&state.config, &claims.sub, &claims.device_id, claims.ver)?;
@@ -615,7 +672,7 @@ async fn auth_me(
     headers: HeaderMap,
 ) -> AppResult<Json<AuthMeResponse>> {
     let claims = validated_session_from_headers(&headers, &state.config, &state.pool)
-        .await
+        .await?
         .ok_or(AppError::Unauthorized)?;
     Ok(Json(AuthMeResponse {
         ok: true,
@@ -628,8 +685,9 @@ async fn auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
-    if let Some(claims) = validated_session_from_headers(&headers, &state.config, &state.pool).await
-    {
+    // The conditional update validates ownership and version atomically.
+    // A stale session is already revoked. A failed write must leave the cookie intact.
+    if let Some(claims) = session_from_headers(&headers, &state.config) {
         let client = state.pool.get().await?;
         client
             .execute(
@@ -654,8 +712,8 @@ async fn register_device(
 ) -> AppResult<Json<DeviceRegistrationResponse>> {
     validate_non_empty("deviceId", &request.device_id)?;
     validate_non_empty("platform", &request.platform)?;
-    let client = state.pool.get().await?;
     let issued_device_token = if is_legacy_device_bootstrap(&headers, &state.config) {
+        let client = state.pool.get().await?;
         let device_token = format!("antirot_{}", Uuid::new_v4().simple());
         let api_token_hash = token_hash(&device_token);
         let registered = client
@@ -704,6 +762,7 @@ async fn register_device(
         Some(device_token)
     } else {
         require_device_auth_for(&headers, &state.config, &state.pool, &request.device_id).await?;
+        let client = state.pool.get().await?;
         let updated = client
             .execute(
                 "
@@ -973,7 +1032,7 @@ fn confirm_scheduled_alarm_query() -> &'static str {
     "UPDATE alarms SET status = 'scheduled', scheduled_local_id = $4,
          scheduled_at = now(), delivery_lease_expires_at = NULL, updated_at = now()
      WHERE id = $1 AND device_id = $2 AND delivery_token = $3
-       AND (status = 'leased'
+       AND ((status = 'leased' AND delivery_lease_expires_at > clock_timestamp())
          OR (status = 'scheduled' AND scheduled_local_id = $4))"
 }
 
@@ -1186,6 +1245,23 @@ async fn reconcile_alarms(
     }))
 }
 
+fn validate_snooze_replay(
+    stored_hash: &str,
+    stored_minutes: i32,
+    stored_device_id: &str,
+    parameters_hash: &str,
+    minutes: i32,
+    device_id: &str,
+) -> AppResult<()> {
+    if stored_hash != parameters_hash || stored_minutes != minutes || stored_device_id != device_id
+    {
+        return Err(AppError::Conflict(
+            "snooze was already applied with different parameters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn record_alarm_action(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1243,26 +1319,26 @@ async fn record_alarm_action(
                 let stored_hash: String = replay.get("parameters_hash");
                 let stored_minutes: i32 = replay.get("duration_minutes");
                 let stored_device_id: String = replay.get("request_device_id");
-                if stored_hash != parameters_hash
-                    || stored_minutes != minutes
-                    || stored_device_id != request.device_id
-                {
-                    return Err(AppError::Conflict(
-                        "snooze was already applied with different parameters".to_string(),
-                    ));
-                }
+                validate_snooze_replay(
+                    &stored_hash,
+                    stored_minutes,
+                    &stored_device_id,
+                    &parameters_hash,
+                    minutes,
+                    &request.device_id,
+                )?;
                 let replacement_alarm_id: String = replay.get("replacement_alarm_id");
                 let replacement_row = transaction
                     .query_one(
                         "SELECT id, kind, series_id, generation, delivery_token, severity,
                              title, message, fire_at, hidden_buffer_applied,
-                             requires_acknowledgement, expires_at
+                             requires_acknowledgement, expires_at, status
                          FROM alarms WHERE id = $1 AND device_id = $2",
                         &[&replacement_alarm_id, &request.device_id],
                     )
                     .await?;
                 replacement_alarm = Some(alarm_from_row(&replacement_row));
-                "pending".to_string()
+                replacement_row.get::<_, String>("status")
             } else {
                 // A retry of the original action is handled above. A delayed notification
                 // from a cleared generation must never create a new alarm family.
@@ -1294,10 +1370,11 @@ async fn record_alarm_action(
                 let next_generation = transaction
                     .query_opt(
                         "UPDATE user_runtime_states
-                     SET alarm_generation = GREATEST(alarm_generation, $2) + 1
+                     SET alarm_generation = alarm_generation + 1, alarm_series_id = $4
                      WHERE user_id = (SELECT user_id FROM devices WHERE device_id = $1)
+                       AND alarm_generation = $2 AND alarm_series_id = $3
                      RETURNING alarm_generation",
-                        &[&request.device_id, &generation],
+                        &[&request.device_id, &generation, &series_id, &next_series_id],
                     )
                     .await?
                     .map(|row| row.get::<_, i64>("alarm_generation"))
@@ -1312,7 +1389,7 @@ async fn record_alarm_action(
                 let devices = transaction
                     .query(
                         "SELECT device_id FROM devices
-                     WHERE user_id = (SELECT user_id FROM devices WHERE device_id = $1)",
+                     WHERE device_id = $1 OR user_id = (SELECT user_id FROM devices WHERE device_id = $1)",
                         &[&request.device_id],
                     )
                     .await?;
@@ -1370,11 +1447,6 @@ async fn record_alarm_action(
                 "pending".to_string()
             }
         }
-        "scheduled" => {
-            return Err(AppError::BadRequest(
-                "use /alarms/reconcile with the delivery token to confirm scheduling".to_string(),
-            ));
-        }
         "ack" | "stop" | "dismiss" | "clear" => {
             transaction
                 .execute(
@@ -1390,16 +1462,7 @@ async fn record_alarm_action(
                 .await?;
             "acknowledged".to_string()
         }
-        other => {
-            warn!(alarm_id = %alarm_id, action = %other, "recorded unknown alarm action");
-            transaction
-                .execute(
-                    "UPDATE alarms SET status = 'action_recorded', updated_at = now() WHERE id = $1",
-                    &[&alarm_id],
-                )
-                .await?;
-            "action_recorded".to_string()
-        }
+        _ => return Err(AppError::BadRequest("unsupported alarm action".to_string())),
     };
 
     transaction.commit().await?;
@@ -1506,6 +1569,17 @@ fn default_device_name(platform: Option<&str>) -> String {
 fn normalize_action(path_action: &str, body_action: &str) -> AppResult<String> {
     let path_action = path_action.trim().to_ascii_lowercase();
     let body_action = body_action.trim().to_ascii_lowercase();
+    if path_action == "scheduled" {
+        return Err(AppError::BadRequest(
+            "use /alarms/reconcile with the delivery token to confirm scheduling".to_string(),
+        ));
+    }
+    if !matches!(
+        path_action.as_str(),
+        "ack" | "stop" | "dismiss" | "clear" | "snooze"
+    ) {
+        return Err(AppError::BadRequest("unsupported alarm action".to_string()));
+    }
     if body_action.is_empty() || body_action == path_action {
         Ok(path_action)
     } else {
@@ -1550,6 +1624,11 @@ async fn verify_google_id_token(
             AppError::Upstream("Google token verification failed".to_string())
         })?;
 
+    if response.status().is_server_error() || response.status().as_u16() == 429 {
+        return Err(AppError::Upstream(
+            "Google token verification is unavailable".to_string(),
+        ));
+    }
     if !response.status().is_success() {
         return Err(AppError::Unauthorized);
     }
@@ -1775,19 +1854,28 @@ async fn update_memory(
     Json(req): Json<UpdateMemoryRequest>,
 ) -> AppResult<Json<MemoryResponse>> {
     let user_id = get_user_id_from_auth(&headers, &state.config, &state.pool).await?;
-    let client = state.pool.get().await?;
 
     if !allowed_memory_key(&key) {
         return Err(AppError::BadRequest("Invalid memory key".to_string()));
     }
 
-    save_memory_indexed(&client, &state.config, &user_id, &key, &req.content).await?;
+    let mut client = state.pool.get().await?;
+    let transaction = client.transaction().await?;
+    crate::db::lock_account(&*transaction, &user_id).await?;
+    save_memory_canonical(&*transaction, &user_id, &key, &req.content).await?;
+    let row = transaction
+        .query_one(
+            "SELECT content, updated_at FROM user_memories WHERE user_id = $1 AND memory_key = $2",
+            &[&user_id, &key],
+        )
+        .await?;
+    transaction.commit().await?;
 
     Ok(Json(MemoryResponse {
         ok: true,
+        content: normalize_memory_content(&key, row.get("content")),
         key,
-        content: req.content,
-        updated_at: Utc::now(),
+        updated_at: row.get("updated_at"),
     }))
 }
 
@@ -1805,10 +1893,15 @@ async fn create_memory_snapshot(
         .reason
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "manual".to_string());
-    let client = state.pool.get().await?;
-    let outcome =
-        create_memory_snapshot_record(&client, &user_id, req.device_id.as_deref(), &title, &reason)
-            .await?;
+    let mut client = state.pool.get().await?;
+    let outcome = create_memory_snapshot_record(
+        &mut client,
+        &user_id,
+        req.device_id.as_deref(),
+        &title,
+        &reason,
+    )
+    .await?;
 
     Ok(Json(CreateMemorySnapshotResponse {
         ok: true,
@@ -1905,7 +1998,7 @@ async fn chat_coach(
     )
     .await?;
     let client = state.pool.get().await?;
-    let runtime_state = runtime_state_response_payload(&client, &user_id).await?;
+    let runtime_state = runtime_state_response_payload(&**client, &user_id).await?;
     Ok(Json(ChatResponse {
         ok: true,
         reply,
@@ -1978,7 +2071,7 @@ async fn get_runtime_state(
     let client = state.pool.get().await?;
     Ok(Json(RuntimeStateResponse {
         ok: true,
-        runtime_state: runtime_state_response_payload(&client, &user_id).await?,
+        runtime_state: runtime_state_response_payload(&**client, &user_id).await?,
         today_work_log_key: user_day_for(&**client, &user_id, Utc::now())
             .await?
             .work_log_key(),
@@ -2013,42 +2106,51 @@ async fn get_stats(
     let runtime_row = client
         .query_opt(
             "
-            SELECT state, entered_at
-            FROM user_runtime_states
-            WHERE user_id = $1
+            SELECT entered_at,
+                   $2::date::timestamp AT TIME ZONE u.timezone AS today_start,
+                   $3::date::timestamp AT TIME ZONE u.timezone AS week_start,
+                   $4::date::timestamp AT TIME ZONE u.timezone AS month_start
+            FROM user_runtime_states r JOIN users u ON u.id = r.user_id
+            WHERE r.user_id = $1 AND r.state = 'idle'
             ",
-            &[&user_id],
+            &[&user_id, &today, &week_start, &month_start],
         )
         .await?;
-    let runtime_state: Option<String> = runtime_row.as_ref().map(|row| row.get("state"));
-    let runtime_entered_at: Option<DateTime<Utc>> =
-        runtime_row.as_ref().map(|row| row.get("entered_at"));
 
     let mut day_logs = Vec::new();
+    let first_day = week_start.min(month_start);
     let mut checked_tasks_total = 0;
     for row in rows {
         let key: String = row.get("memory_key");
-        let content: String = row.get("content");
         if key == "tasks" {
+            let content: String = row.get("content");
             checked_tasks_total = count_checked_tasks(&content);
-        } else if let Some(date) = work_log_date(&key) {
+        } else if let Some(date) = work_log_date(&key).filter(|d| (first_day..=today).contains(d)) {
+            let content: String = row.get("content");
             day_logs.push(parse_day_log(date, &content));
         }
     }
 
-    if runtime_state.as_deref() == Some("idle") {
-        if let Some(entered_at) = runtime_entered_at {
-            for log in &mut day_logs {
-                if log.date == today {
-                    log.idle_minutes += (now - entered_at).num_minutes().max(0);
-                }
-            }
-        }
-    }
-
-    let today_stats = aggregate_stats("Today", &day_logs, today, today);
-    let week_stats = aggregate_stats("This week", &day_logs, week_start, today);
-    let month_stats = aggregate_stats("This month", &day_logs, month_start, today);
+    let live_idle = |boundary: &str| {
+        runtime_row.as_ref().map_or(0, |row| {
+            current_idle_minutes(now, row.get("entered_at"), row.get(boundary))
+        })
+    };
+    let today_stats = aggregate_stats("Today", &day_logs, today, today, live_idle("today_start"));
+    let week_stats = aggregate_stats(
+        "This week",
+        &day_logs,
+        week_start,
+        today,
+        live_idle("week_start"),
+    );
+    let month_stats = aggregate_stats(
+        "This month",
+        &day_logs,
+        month_start,
+        today,
+        live_idle("month_start"),
+    );
 
     Ok(Json(StatsResponse {
         ok: true,
@@ -2069,6 +2171,11 @@ async fn create_report(
     let user_id = get_user_id_from_auth(&headers, &state.config, &state.pool).await?;
     validate_non_empty("title", &req.title)?;
     validate_non_empty("reportMarkdown", &req.report_markdown)?;
+    if req.window_end < req.window_start {
+        return Err(AppError::BadRequest(
+            "windowEnd precedes windowStart".to_string(),
+        ));
+    }
     if req.report_markdown.chars().count() > 250_000 {
         return Err(AppError::BadRequest(
             "Report is too large. Trim the captured window and try again.".to_string(),
@@ -2161,6 +2268,9 @@ async fn transcribe_speech(
             .await
             .map_err(|err| AppError::BadRequest(format!("invalid audio upload: {err}")))?;
 
+        if bytes.is_empty() {
+            return Err(AppError::BadRequest("audio upload is empty".to_string()));
+        }
         if bytes.len() > MAX_AUDIO_UPLOAD_BYTES {
             return Err(AppError::BadRequest(
                 "audio upload is too large; keep voice notes under 25MB".to_string(),
@@ -2248,6 +2358,7 @@ async fn synthesize_speech(
         })?;
     let voice_id = req
         .voice_id
+        .filter(|voice| !voice.trim().is_empty())
         .or_else(|| state.config.speech.inworld_tts_voice_id.clone())
         .ok_or_else(|| {
             AppError::BadRequest(
@@ -2286,7 +2397,7 @@ async fn synthesize_speech(
         .build()
         .map_err(|err| {
             warn!(error = %err, "🔴 FALLBACK: Inworld transport failed - Reason: HTTP client could not be built - Impact: coach reply remains readable text-only and speech can be retried");
-            AppError::BadRequest("Inworld speech synthesis transport is unavailable".to_string())
+            AppError::Upstream("Inworld speech synthesis transport is unavailable".to_string())
         })?;
     let response = http_client
         .post(&url)
@@ -2296,18 +2407,10 @@ async fn synthesize_speech(
         .await
         .map_err(|err| {
             warn!(error = %err, "🔴 FALLBACK: Inworld transport failed - Reason: provider request could not be sent - Impact: coach reply remains readable text-only and speech can be retried");
-            AppError::BadRequest("Inworld speech synthesis request failed".to_string())
+            AppError::Upstream("Inworld speech synthesis request failed".to_string())
         })?;
     let status = response.status();
     if !status.is_success() {
-        let bytes = response.bytes().await.map_err(|err| {
-            warn!(status = status.as_u16(), error = %err, "🔴 FALLBACK: Inworld response body read failed - Reason: provider error response could not be read - Impact: coach reply remains readable text-only and speech can be retried");
-            AppError::BadRequest(format!(
-                "Inworld speech synthesis failed with HTTP {} and an unreadable response",
-                status.as_u16()
-            ))
-        })?;
-        let _body_was_read_and_bounded = bytes.len();
         warn!(
             status = status.as_u16(),
             "🔴 FALLBACK: Inworld provider returned non-success - Reason: provider rejected the synthesis request - Impact: coach reply remains readable text-only and speech can be retried"
@@ -2322,7 +2425,7 @@ async fn synthesize_speech(
         warn!(
             "🔴 FALLBACK: Inworld speech output empty - Reason: provider stream contained no usable audio - Impact: coach reply remains readable text-only and speech can be retried"
         );
-        return Err(AppError::BadRequest(
+        return Err(AppError::Upstream(
             "Inworld returned an empty speech synthesis stream".to_string(),
         ));
     }
@@ -2398,7 +2501,7 @@ async fn transcribe_smallest_prerecorded(
         .build()
         .map_err(|err| {
             warn!(error = %err, "🔴 FALLBACK: Smallest transport failed - Reason: HTTP client could not be built - Impact: user must type or retry voice input");
-            AppError::BadRequest("Smallest speech transcription transport is unavailable".to_string())
+            AppError::Upstream("Smallest speech transcription transport is unavailable".to_string())
         })?;
     let response = http_client
         .post(&url)
@@ -2409,13 +2512,9 @@ async fn transcribe_smallest_prerecorded(
         .await
         .map_err(|err| {
             warn!(error = %err, "🔴 FALLBACK: Smallest transport failed - Reason: provider request could not be sent - Impact: user must type or retry voice input");
-            AppError::BadRequest("Smallest speech transcription request failed".to_string())
+            AppError::Upstream("Smallest speech transcription request failed".to_string())
         })?;
     let status = response.status();
-    let body = response.text().await.map_err(|err| {
-        warn!(status = status.as_u16(), error = %err, "🔴 FALLBACK: Smallest response body read failed - Reason: provider response could not be read - Impact: user must type or retry voice input");
-        AppError::BadRequest("Smallest transcription response could not be read".to_string())
-    })?;
     if !status.is_success() {
         warn!(
             status = status.as_u16(),
@@ -2427,19 +2526,32 @@ async fn transcribe_smallest_prerecorded(
         )));
     }
 
-    let value: Value = serde_json::from_str(&body).map_err(|err| {
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|err| {
+        warn!(status = status.as_u16(), error = %err, "🔴 FALLBACK: Smallest response body read failed - Reason: provider response could not be read - Impact: user must type or retry voice input");
+        AppError::Upstream("Smallest transcription response could not be read".to_string())
+    })? {
+        if chunk.len() > MAX_AUDIO_UPLOAD_BYTES.saturating_sub(body.len()) {
+            warn!("🔴 FALLBACK: Smallest response too large - Reason: transcription exceeded the upload size limit - Impact: user must type or retry voice input");
+            return Err(AppError::Upstream("Smallest response too large".to_string()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&body).map_err(|err| {
         warn!(error = %err, "🔴 FALLBACK: Smallest response JSON invalid - Reason: provider returned malformed transcription JSON - Impact: user must type or retry voice input");
-        AppError::BadRequest("Smallest returned invalid transcription JSON".to_string())
+        AppError::Upstream("Smallest returned invalid transcription JSON".to_string())
     })?;
-    let text = value
-        .get("transcription")
-        .or_else(|| value.get("text"))
-        .or_else(|| value.get("full_transcript"))
-        .and_then(Value::as_str)
+    Ok(transcript_text(&value).to_string())
+}
+
+fn transcript_text(value: &Value) -> &str {
+    ["transcription", "text", "full_transcript"]
+        .into_iter()
+        .filter_map(|key| value.get(key)?.as_str())
+        .map(str::trim)
+        .find(|text| !text.is_empty())
         .unwrap_or_default()
-        .trim()
-        .to_string();
-    Ok(text)
 }
 
 fn smallest_prerecorded_stt_url(base_url: &str) -> String {
@@ -2452,20 +2564,23 @@ async fn collect_inworld_streamed_audio(mut response: reqwest::Response) -> AppR
     let mut audio = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|err| {
         warn!(error = %err, "🔴 FALLBACK: Inworld stream read failed - Reason: provider audio stream could not be read - Impact: coach reply remains readable text-only and speech can be retried");
-        AppError::BadRequest("Inworld speech synthesis stream could not be read".to_string())
+        AppError::Upstream("Inworld speech synthesis stream could not be read".to_string())
     })? {
         if chunk.len() > MAX_INWORLD_STREAM_BUFFER_BYTES.saturating_sub(pending.len()) {
             warn!(
                 "🔴 FALLBACK: Inworld stream frame too large - Reason: provider stream exceeded the bounded parser buffer - Impact: coach reply remains readable text-only and speech can be retried"
             );
-            return Err(AppError::BadRequest(
+            return Err(AppError::Upstream(
                 "Inworld speech synthesis stream frame is too large".to_string(),
             ));
         }
         pending.push_str(&String::from_utf8_lossy(&chunk));
         drain_inworld_stream_values(&mut pending, &mut audio)?;
     }
-    drain_inworld_stream_values(&mut pending, &mut audio)?;
+    if !pending.trim().is_empty() {
+        warn!("🔴 FALLBACK: Inworld stream truncated - Reason: provider ended mid-frame - Impact: coach reply remains readable text-only and speech can be retried");
+        return Err(AppError::Upstream("Incomplete Inworld stream".to_string()));
+    }
     Ok(audio)
 }
 
@@ -2474,7 +2589,7 @@ fn drain_inworld_stream_values(pending: &mut String, audio: &mut Vec<u8>) -> App
         warn!(
             "🔴 FALLBACK: Inworld stream frame too large - Reason: provider stream exceeded the bounded parser buffer - Impact: coach reply remains readable text-only and speech can be retried"
         );
-        return Err(AppError::BadRequest(
+        return Err(AppError::Upstream(
             "Inworld speech synthesis stream frame is too large".to_string(),
         ));
     }
@@ -2498,7 +2613,7 @@ fn drain_inworld_stream_values(pending: &mut String, audio: &mut Vec<u8>) -> App
             Some(Err(err)) if err.is_eof() => return Ok(()),
             Some(Err(err)) => {
                 warn!(error = %err, "🔴 FALLBACK: Inworld stream JSON invalid - Reason: provider returned malformed streamed JSON - Impact: coach reply remains readable text-only and speech can be retried");
-                return Err(AppError::BadRequest(format!(
+                return Err(AppError::Upstream(format!(
                     "Inworld returned invalid speech synthesis stream JSON: {err}"
                 )));
             }
@@ -2508,14 +2623,11 @@ fn drain_inworld_stream_values(pending: &mut String, audio: &mut Vec<u8>) -> App
 }
 
 fn handle_inworld_stream_value(value: Value, audio: &mut Vec<u8>) -> AppResult<()> {
-    if let Some(error) = value.get("error") {
+    if value.get("error").is_some() {
         warn!(
             "🔴 FALLBACK: Inworld provider stream error - Reason: provider returned an explicit streamed error - Impact: coach reply remains readable text-only and speech can be retried"
         );
-        return Err(AppError::BadRequest(format!(
-            "Inworld speech synthesis stream error: {}",
-            error.to_string().chars().take(300).collect::<String>()
-        )));
+        return Err(AppError::Upstream("Inworld stream error".to_string()));
     }
 
     let audio_content = value
@@ -2527,13 +2639,13 @@ fn handle_inworld_stream_value(value: Value, audio: &mut Vec<u8>) -> AppResult<(
     if !audio_content.is_empty() {
         let bytes = BASE64_STANDARD.decode(audio_content).map_err(|err| {
             warn!(error = %err, "🔴 FALLBACK: Inworld stream audio invalid - Reason: provider returned invalid base64 audio - Impact: coach reply remains readable text-only and speech can be retried");
-            AppError::BadRequest(format!("Inworld returned invalid audioContent: {err}"))
+            AppError::Upstream(format!("Inworld returned invalid audioContent: {err}"))
         })?;
         if bytes.len() > MAX_SYNTHESIZED_AUDIO_BYTES.saturating_sub(audio.len()) {
             warn!(
                 "🔴 FALLBACK: Inworld speech output too large - Reason: provider audio exceeded the bounded response limit - Impact: coach reply remains readable text-only and speech can be retried"
             );
-            return Err(AppError::BadRequest(
+            return Err(AppError::Upstream(
                 "Inworld speech synthesis output is too large".to_string(),
             ));
         }
@@ -2678,7 +2790,8 @@ async fn test_reset(
             ))
         }
     };
-    let client = state.pool.get().await?;
+    let mut connection = state.pool.get().await?;
+    let client = connection.transaction().await?;
 
     client
         .execute(
@@ -2694,6 +2807,48 @@ async fn test_reset(
         )
         .await?;
 
+    let registered = client
+        .execute(
+            "
+            INSERT INTO devices (
+                device_id,
+                user_id,
+                workspace_id,
+                device_name,
+                api_token_hash,
+                platform,
+                app_version,
+                notification_capability,
+                usage_capability,
+                paired_at
+            )
+            VALUES ($1, $2, 'main', 'Backend Userflow Test Device', $3, 'ios', 'test', 'remote_notification', 'unknown', now())
+            ON CONFLICT (device_id) DO UPDATE SET
+                user_id = EXCLUDED.user_id,
+                workspace_id = EXCLUDED.workspace_id,
+                device_name = EXCLUDED.device_name,
+                api_token_hash = EXCLUDED.api_token_hash,
+                platform = EXCLUDED.platform,
+                app_version = EXCLUDED.app_version,
+                notification_capability = EXCLUDED.notification_capability,
+                usage_capability = EXCLUDED.usage_capability,
+                push_provider = NULL, push_token = NULL,
+                paired_at = EXCLUDED.paired_at,
+                updated_at = now()
+            WHERE devices.user_id = EXCLUDED.user_id
+            ",
+            &[&device_id, &user_id, &api_token_hash],
+        )
+        .await?;
+
+    if registered != 1 {
+        return Err(AppError::Conflict(
+            "fixture device owner mismatch".to_string(),
+        ));
+    }
+    client
+        .execute("DELETE FROM chat_turns WHERE user_id = $1", &[&user_id])
+        .await?;
     client
         .execute("DELETE FROM alarms WHERE device_id = $1", &[&device_id])
         .await?;
@@ -2740,38 +2895,6 @@ async fn test_reset(
     client
         .execute(
             "
-            INSERT INTO devices (
-                device_id,
-                user_id,
-                workspace_id,
-                device_name,
-                api_token_hash,
-                platform,
-                app_version,
-                notification_capability,
-                usage_capability,
-                paired_at
-            )
-            VALUES ($1, $2, 'main', 'Backend Userflow Test Device', $3, 'ios', 'test', 'remote_notification', 'unknown', now())
-            ON CONFLICT (device_id) DO UPDATE SET
-                user_id = EXCLUDED.user_id,
-                workspace_id = EXCLUDED.workspace_id,
-                device_name = EXCLUDED.device_name,
-                api_token_hash = EXCLUDED.api_token_hash,
-                platform = EXCLUDED.platform,
-                app_version = EXCLUDED.app_version,
-                notification_capability = EXCLUDED.notification_capability,
-                usage_capability = EXCLUDED.usage_capability,
-                paired_at = EXCLUDED.paired_at,
-                updated_at = now()
-            ",
-            &[&device_id, &user_id, &api_token_hash],
-        )
-        .await?;
-
-    client
-        .execute(
-            "
             INSERT INTO user_runtime_states (user_id, state, source_tool, metadata)
             VALUES ($1, $2, 'test_reset', '{}'::JSONB)
             ON CONFLICT (user_id) DO UPDATE SET
@@ -2784,7 +2907,9 @@ async fn test_reset(
         )
         .await?;
 
-    Ok(Json(test_snapshot(&client, &user_id, &device_id).await?))
+    let snapshot = test_snapshot(&*client, &user_id, &device_id).await?;
+    client.commit().await?;
+    Ok(Json(snapshot))
 }
 
 async fn test_context(
@@ -2846,9 +2971,9 @@ async fn test_memory_distill(
     let date = request
         .date
         .ok_or_else(|| AppError::BadRequest("date is required".to_string()))?;
-    let client = state.pool.get().await?;
+    let mut client = state.pool.get().await?;
     Ok(Json(
-        distill_date_for_test(&client, &state.config, &request.user_id, date).await?,
+        distill_date_for_test(&mut client, &state.config, &request.user_id, date).await?,
     ))
 }
 
@@ -2861,20 +2986,23 @@ async fn test_alarm_wake_seed(
     require_admin_auth(&headers, &state.config)?;
     let mut client = state.pool.get().await?;
     let transaction = client.transaction().await?;
-    transaction
+    let updated = transaction
         .execute(
             "UPDATE devices SET push_provider='apns', push_token='test-apns-token', updated_at=now()
              WHERE device_id=$1 AND user_id=$2",
             &[&request.device_id, &request.user_id],
         )
         .await?;
+    if updated != 1 {
+        return Err(AppError::NotFound);
+    }
     for suffix in ["pending", "expired"] {
         let alarm_id = format!("test-worker-alarm-{suffix}-{}", Uuid::new_v4());
         let series_id = format!("test-worker-series-{suffix}-{}", Uuid::new_v4());
         persist_alarm(
             &*transaction,
             &AlarmWrite {
-                id: alarm_id,
+                id: alarm_id.clone(),
                 device_id: request.device_id.clone(),
                 kind: AlarmKind::Test,
                 series_id,
@@ -2889,30 +3017,29 @@ async fn test_alarm_wake_seed(
             },
         )
         .await?;
+        // Prioritise only this run's probes, leaving previous attempts untouched.
+        transaction
+            .execute(
+                "UPDATE alarm_wake_outbox SET next_attempt_at=now() - interval '1 day'
+                 WHERE device_id=$1 AND alarm_id=$2",
+                &[&request.device_id, &alarm_id],
+            )
+            .await?;
+        if suffix == "expired" {
+            transaction
+                .execute(
+                    "UPDATE alarm_wake_outbox
+                     SET status='in_progress', lease_token='expired-test-lease',
+                         lease_expires_at=now() - interval '1 minute'
+                     WHERE device_id=$1 AND alarm_id=$2",
+                    &[&request.device_id, &alarm_id],
+                )
+                .await?;
+        }
     }
-    // Put the worker probes ahead of unrelated wake rows left by earlier
-    // integration runs, which can each enqueue hundreds of cancellation probes.
-    transaction
-        .execute(
-            "UPDATE alarm_wake_outbox SET next_attempt_at=now() - interval '1 day'
-             WHERE device_id=$1 AND id LIKE 'wake:test-worker-series-%'",
-            &[&request.device_id],
-        )
-        .await?;
-    transaction
-        .execute(
-            "UPDATE alarm_wake_outbox
-             SET status='in_progress', lease_token='expired-test-lease',
-                 lease_expires_at=now() - interval '1 minute'
-             WHERE device_id=$1 AND id LIKE 'wake:test-worker-series-expired-%'",
-            &[&request.device_id],
-        )
-        .await?;
+    let snapshot = test_snapshot(&*transaction, &request.user_id, &request.device_id).await?;
     transaction.commit().await?;
-    let client = state.pool.get().await?;
-    Ok(Json(
-        test_snapshot(&client, &request.user_id, &request.device_id).await?,
-    ))
+    Ok(Json(snapshot))
 }
 
 async fn admin_context(
@@ -2930,7 +3057,7 @@ async fn admin_context(
     let report =
         build_context_report(&state.pool, &state.config, &user_id, &provider, &model).await?;
     let client = state.pool.get().await?;
-    let runtime_state = runtime_state_response_payload(&client, &user_id).await?;
+    let runtime_state = runtime_state_response_payload(&**client, &user_id).await?;
     let sleep_metrics = sleep_metrics_report(&**client, &user_id).await?;
 
     Ok(Json(AdminContextResponse {
@@ -2975,7 +3102,7 @@ async fn test_tool(
     Ok(Json(TestToolResponse {
         ok,
         result,
-        snapshot: test_snapshot(&client, &user_id, &device_id).await?,
+        snapshot: test_snapshot(&**client, &user_id, &device_id).await?,
     }))
 }
 
@@ -2990,14 +3117,24 @@ async fn test_state(
     let user_id = query.user_id.unwrap_or_else(|| "admin".to_string());
     let device_id = query.device_id.unwrap_or_else(|| "test-device".to_string());
     let client = state.pool.get().await?;
-    Ok(Json(test_snapshot(&client, &user_id, &device_id).await?))
+    Ok(Json(test_snapshot(&**client, &user_id, &device_id).await?))
 }
 
 async fn test_snapshot(
-    client: &tokio_postgres::Client,
+    client: &(impl tokio_postgres::GenericClient + Sync),
     user_id: &str,
     device_id: &str,
 ) -> AppResult<TestStateResponse> {
+    if client
+        .query_opt(
+            "SELECT 1 FROM devices WHERE device_id=$1 AND user_id=$2",
+            &[&device_id, &user_id],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound);
+    }
     let runtime_state = runtime_state_response_payload(client, user_id).await?;
 
     let alarm_rows = client
@@ -3077,7 +3214,7 @@ async fn test_snapshot(
 }
 
 async fn runtime_state_response_payload(
-    client: &tokio_postgres::Client,
+    client: &(impl tokio_postgres::GenericClient + Sync),
     user_id: &str,
 ) -> AppResult<Option<RuntimeStateResponsePayload>> {
     Ok(client
@@ -3114,6 +3251,33 @@ fn work_log_date(key: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(suffix, "%Y_%m_%d").ok()
 }
 
+fn current_idle_minutes(
+    now: DateTime<Utc>,
+    entered_at: DateTime<Utc>,
+    period_start: DateTime<Utc>,
+) -> i64 {
+    (now - entered_at.max(period_start)).num_minutes().max(0)
+}
+
+fn parse_session_end(end: &str) -> Option<(i64, i64, Option<&str>, DateTime<Utc>)> {
+    let (fields, _) = end.rsplit_once(" at ")?;
+    let (actual, rest) = fields
+        .trim()
+        .split_once(" actual mins, productivity level ")?;
+    let (productivity, suffix) = rest.split_once('%')?;
+    let actual = actual.parse::<i64>().ok()?;
+    let productivity = productivity.parse::<i64>().ok()?;
+    if !(1..=1440).contains(&actual) || !(0..=100).contains(&productivity) {
+        return None;
+    }
+    let title = if suffix.is_empty() {
+        None
+    } else {
+        Some(suffix.strip_prefix(" task: ")?)
+    };
+    Some((actual, productivity, title, parse_timestamp_after_at(end)?))
+}
+
 fn parse_day_log(date: NaiveDate, content: &str) -> DayStats {
     let mut stats = DayStats {
         date,
@@ -3146,23 +3310,16 @@ fn parse_day_log(date: NaiveDate, content: &str) -> DayStats {
                 stats.session_starts.push(at);
             }
         } else if let Some(end) = event.strip_prefix("session_end:") {
-            let actual = parse_number_before(line, " actual mins").unwrap_or(0);
-            let productivity = parse_number_after(line, "productivity level ")
-                .unwrap_or(100)
-                .clamp(0, 100);
+            let Some((actual, productivity, title, at)) = parse_session_end(end) else {
+                continue;
+            };
             stats.work_minutes += actual;
             stats.unproductive_hundredths += actual * (100 - productivity);
-            let recorded_title = end
-                .split_once("% task: ")
-                .and_then(|(_, rest)| rest.rsplit_once(" at "))
-                .and_then(|(title, _)| normalized_title(title));
-            if let Some(title) = recorded_title.or(task.take()) {
+            if let Some(title) = title.and_then(normalized_title).or(task.take()) {
                 stats.worked_tasks.insert(title);
             }
             stats.sessions_completed += 1;
-            if let Some(at) = parse_timestamp_after_at(line) {
-                stats.session_ends.push(at);
-            }
+            stats.session_ends.push(at);
         } else if event.starts_with("break_start:") {
             if let (Some(at), Some(minutes)) = (
                 parse_timestamp_after_at(line),
@@ -3186,9 +3343,10 @@ fn aggregate_stats(
     logs: &[DayStats],
     start: NaiveDate,
     end: NaiveDate,
+    live_idle: i64,
 ) -> StatsPeriodResponse {
     let mut work_minutes = 0;
-    let mut idle_minutes = 0;
+    let mut idle_minutes = live_idle;
     let mut unproductive_hundredths = 0;
     let mut worked_tasks = HashSet::new();
     let mut sessions_completed = 0;
@@ -3219,8 +3377,13 @@ fn idle_gaps_between_sessions(
     breaks: &[(DateTime<Utc>, DateTime<Utc>)],
 ) -> i64 {
     let mut idle = Duration::zero();
+    let mut covered_until = None;
     for end in ends {
-        if let Some(&next) = starts.iter().find(|start| *start > end) {
+        if covered_until.is_some_and(|until| *end < until) {
+            continue;
+        }
+        if let Some(&next) = starts.get(starts.partition_point(|start| start <= end)) {
+            covered_until = Some(next);
             // Clip planned breaks to this gap and count overlapping breaks only once.
             let mut cursor = *end;
             for &(from, until) in breaks {
@@ -3264,19 +3427,7 @@ fn parse_timestamp_after_at(line: &str) -> Option<DateTime<Utc>> {
 
 fn parse_number_before(line: &str, marker: &str) -> Option<i64> {
     let before = line.split_once(marker)?.0;
-    before
-        .split_whitespace()
-        .rev()
-        .find_map(|part| part.parse::<i64>().ok())
-}
-
-fn parse_number_after(line: &str, marker: &str) -> Option<i64> {
-    let after = line.split_once(marker)?.1;
-    let digits = after
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>();
-    digits.parse::<i64>().ok()
+    before.split_whitespace().next_back()?.parse().ok()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3375,8 +3526,10 @@ mod tests {
         let query = confirm_scheduled_alarm_query();
         assert!(query.contains("delivery_token = $3"), "{query}");
         assert!(query.contains("status = 'scheduled'"), "{query}");
-        assert!(query.contains("scheduled_local_id"), "{query}");
-        assert!(query.contains("scheduled_local_id = $4"), "{query}");
+        let predicate = query.split_once("WHERE").unwrap().1;
+        assert!(predicate.contains("status = 'scheduled' AND scheduled_local_id = $4"));
+        assert!(predicate
+            .contains("status = 'leased' AND delivery_lease_expires_at > clock_timestamp()"));
         assert!(query.contains("status = 'leased'"), "{query}");
     }
 
@@ -3397,6 +3550,13 @@ mod tests {
 
     #[test]
     fn snooze_replay_is_durable_and_parameter_fenced() {
+        let check = |hash, minutes, device| {
+            validate_snooze_replay(hash, minutes, device, "minutes:9", 9, "phone")
+        };
+        assert!(check("minutes:9", 9, "phone").is_ok());
+        assert!(check("minutes:5", 9, "phone").is_err());
+        assert!(check("minutes:9", 5, "phone").is_err());
+        assert!(check("minutes:9", 9, "tablet").is_err());
         let load = snooze_action_replay_query();
         assert!(load.contains("alarm_action_replays"), "{load}");
         assert!(load.contains("FOR UPDATE"), "{load}");
@@ -3554,7 +3714,7 @@ mod tests {
 - break_start: 30 mins at 2026-07-05T08:02:00Z
 - session_start: draft   PR (estimated 15 mins) at 2026-07-05T08:35:00Z
 - session_end: 1 actual mins, productivity level 50% at 2026-07-05T08:36:00Z";
-        let period = aggregate_stats("Today", &[parse_day_log(date, log)], date, date);
+        let period = aggregate_stats("Today", &[parse_day_log(date, log)], date, date, 0);
         assert_eq!(period.sessions_completed, 2);
         assert_eq!(period.tasks_done, 1);
         assert_eq!(period.idle_minutes, 4);
@@ -3581,6 +3741,106 @@ mod tests {
         assert_eq!(parsed.sessions_completed, 2);
     }
 
+    #[test]
+    fn onboarding_retry_preserves_notes_and_learned_address() {
+        let profile = onboarding_profile(None, "Alex", "UTC");
+        assert_eq!(onboarding_profile(Some(&profile), "Alex", "UTC"), profile);
+        let edited = profile.replace("Preferred address: Alex", "Preferred address: Al")
+            + "- Name: project nickname\n";
+        let updated = onboarding_profile(Some(&edited), "Alexis", "Asia/Kolkata");
+        assert!(
+            updated.contains("- Name: Alexis\n- Preferred address: Al\n- Timezone: Asia/Kolkata")
+        );
+        assert!(updated.ends_with("- Name: project nickname\n"));
+        let renamed = onboarding_profile(Some(&profile), "Alexis", "UTC");
+        assert!(renamed.contains("- Preferred address: Alexis\n"));
+    }
+
+    #[test]
+    fn alarm_actions_reject_unknown_empty_and_mismatched_inputs() {
+        for action in ["", "  ", "other", "scheduled"] {
+            assert!(normalize_action(action, action).is_err());
+        }
+        assert!(normalize_action("ack", "clear").is_err());
+        assert_eq!(normalize_action(" Snooze ", "").unwrap(), "snooze");
+    }
+
+    #[test]
+    fn idle_is_clipped_to_each_reporting_window_even_without_logs() {
+        let now = "2026-07-05T18:40:00Z".parse::<DateTime<Utc>>().unwrap();
+        let entered = now - Duration::minutes(40);
+        let midnight = now - Duration::minutes(10);
+        let today = aggregate_stats(
+            "Today",
+            &[],
+            now.date_naive(),
+            now.date_naive(),
+            current_idle_minutes(now, entered, midnight),
+        );
+        assert_eq!(today.idle_minutes, 10);
+        assert_eq!(
+            current_idle_minutes(now, entered, now - Duration::days(1)),
+            40
+        );
+        assert_eq!(
+            current_idle_minutes(now, now + Duration::minutes(2), midnight),
+            0
+        );
+    }
+
+    #[test]
+    fn editable_logs_skip_invalid_sessions_and_duplicate_idle_gaps() {
+        let date = NaiveDate::from_ymd_opt(2026, 7, 5).unwrap();
+        for (minutes, productivity) in [
+            ("-1", "50"),
+            ("0", "50"),
+            ("1441", "50"),
+            ("4 unknown", "80"),
+            ("9223372036854775807", "0"),
+            ("10", "101"),
+            ("10", "bad"),
+        ] {
+            let line = format!("- session_end: {minutes} actual mins, productivity level {productivity}% at 2026-07-05T10:00:00Z");
+            let log = parse_day_log(date, &line);
+            assert_eq!((log.sessions_completed, log.work_minutes), (0, 0));
+        }
+        let log = "- session_end: 10 actual mins, productivity level 50% at invalid
+- session_end: 10 actual mins, productivity level 50% at 2026-07-05T10:00:00Z
+- session_end: 5 actual mins, productivity level 50% at 2026-07-05T10:05:00Z
+- break_start: 12 invalid mins at 2026-07-05T10:06:00Z
+- session_start: Draft (estimated 10 mins) at 2026-07-05T10:20:00Z";
+        let stats = parse_day_log(date, log);
+        assert_eq!(stats.sessions_completed, 2);
+        assert_eq!(stats.idle_minutes, 20);
+    }
+
+    #[test]
+    fn transcript_uses_first_nonblank_string() {
+        for invalid in [Value::Null, json!(42), json!("  ")] {
+            let value =
+                json!({"transcription":invalid, "text":"  hello ", "full_transcript":"later"});
+            assert_eq!(transcript_text(&value), "hello");
+        }
+        assert_eq!(
+            transcript_text(&json!({"text":"", "full_transcript":"last"})),
+            "last"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_audio_is_discarded_on_truncation_or_provider_error() {
+        for body in [
+            r#"{"audioContent":"AQI="}{"result":"#,
+            r#"{"audioContent":"AQI="}{"error":"private-marker"}"#,
+        ] {
+            let response = axum::http::Response::new(body);
+            let result = collect_inworld_streamed_audio(response.into()).await;
+            assert!(
+                matches!(result, Err(AppError::Upstream(message)) if !message.contains("private-marker"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn inworld_audio_stream_preserves_frame_order() {
         let response = axum::http::Response::new(
@@ -3601,7 +3861,7 @@ mod tests {
         let result = handle_inworld_stream_value(value, &mut audio);
 
         assert!(
-            matches!(result, Err(AppError::BadRequest(message)) if message.contains("too large"))
+            matches!(result, Err(AppError::Upstream(message)) if message.contains("too large"))
         );
     }
 
@@ -3613,30 +3873,44 @@ mod tests {
         let result = drain_inworld_stream_values(&mut pending, &mut audio);
 
         assert!(
-            matches!(result, Err(AppError::BadRequest(message)) if message.contains("too large"))
+            matches!(result, Err(AppError::Upstream(message)) if message.contains("too large"))
         );
     }
 
     #[test]
     fn speech_failure_logs_cover_all_provider_branches() {
-        let source = include_str!("routes.rs");
-        for reason in [
-            "Smallest transport failed",
-            "Smallest response body read failed",
-            "Smallest provider returned non-success",
-            "Smallest response JSON invalid",
-            "Smallest transcription empty",
-            "Inworld transport failed",
-            "Inworld response body read failed",
-            "Inworld provider returned non-success",
-            "Inworld stream read failed",
-            "Inworld stream JSON invalid",
-            "Inworld speech output empty",
+        let source = include_str!("routes.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        for (provider, reason) in [
+            ("Smallest", "HTTP client could not be built"),
+            ("Smallest", "provider request could not be sent"),
+            ("Inworld", "HTTP client could not be built"),
+            ("Inworld", "provider request could not be sent"),
         ] {
-            assert!(
-                source.contains(&format!("🔴 FALLBACK: {reason} - Reason:")),
-                "missing fallback log for {reason}"
-            );
+            assert!(source.contains(&format!(
+                "🔴 FALLBACK: {provider} transport failed - Reason: {reason} - Impact:"
+            )));
+        }
+        for (reason, count) in [
+            ("Smallest response body read failed", 1),
+            ("Smallest provider returned non-success", 1),
+            ("Smallest response JSON invalid", 1),
+            ("Smallest transcription empty", 1),
+            ("Smallest response too large", 1),
+            ("Inworld provider returned non-success", 1),
+            ("Inworld stream read failed", 1),
+            ("Inworld stream JSON invalid", 1),
+            ("Inworld stream truncated", 1),
+            ("Inworld stream frame too large", 2),
+            ("Inworld provider stream error", 1),
+            ("Inworld stream audio invalid", 1),
+            ("Inworld speech output too large", 1),
+            ("Inworld speech output empty", 1),
+        ] {
+            let marker = format!("🔴 FALLBACK: {reason} - Reason:");
+            assert_eq!(source.matches(marker.as_str()).count(), count, "{reason}");
         }
     }
 }

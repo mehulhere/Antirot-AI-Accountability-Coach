@@ -25,7 +25,7 @@ assert.match(backendRoutes, /route\("\/v1\/profile\/onboarding", post\(save_onbo
 assert.match(backendRoutes, /save_memory_canonical\(&\*transaction/u, "profile persistence must use the canonical transaction");
 assert.doesNotMatch(backendRoutes, /save_onboarding_profile[\s\S]{0,3000}process_memory_index_jobs/u, "profile success must not wait for embedding providers");
 assert.match(backendMemory, /pub struct UserDay/u, "one helper must own user-local day selection");
-assert.match(backendMemory, /memory_index_states state/u, "search must fence visibility by active generation");
+assert.match(backendMemory, /FROM memory_chunks chunk\s+JOIN memory_index_states state[^"]*state\.active_index_generation\s*=\s*chunk\.index_generation/u, "search must fence visibility by active generation");
 assert.match(backendMain, /spawn_memory_index_worker\(state\.clone\(\)\)/u, "direct writes need a background index drain independent of chat");
 assert.match(backendMemory, /process_next_memory_index_job/u, "background indexing must claim durable jobs");
 assert.doesNotMatch(backendLlm, /else if file_path == "(?:personality|user_profile|durable|longterm|shortterm|behavior|tasks|routine|sleep|achievements)\.md"/u, "descriptor registry must be the only base filename mapping");
@@ -37,10 +37,11 @@ for (const [name, source] of [["iOS", swiftApi], ["Android", androidApi], ["fron
 assert.match(swiftHome, /saveOnboardingProfile\(name: name, timezone: timezone\)/u, "iOS must pass name and timezone as typed fields");
 assert.match(androidMain, /saveOnboardingProfile\(name,/u, "Android must use typed profile capture instead of hidden chat prose");
 assert.match(frontend, /JSON\.stringify\(\{ name, timezone \}\)/u, "frontend must send name and timezone as fields");
-const onboardingRequestIndex = frontend.indexOf("/v1/profile/onboarding");
-const onboardingSuccessMarkerIndex = frontend.indexOf("ONBOARDING_NAME_SENT_STORAGE_KEY, \"true\"");
-assert.ok(onboardingRequestIndex >= 0 && onboardingSuccessMarkerIndex > onboardingRequestIndex, "frontend must persist onboarding success only after the typed request succeeds");
+assert.match(swiftApi, /"\/v1\/profile\/onboarding",\s*method: "POST",\s*body: OnboardingProfileRequest\(name: name, timezone: timezone\)/u);
+assert.match(androidApi, /body\.put\("timezone", [^;]+\);\s*String text = request\("POST", "\/v1\/profile\/onboarding", body\)/u);
+assert.match(frontend, /const response = await labJson[^\n]*\("\/v1\/profile\/onboarding", \{[^;]*JSON\.stringify\(\{ name, timezone \}\)[^;]*;[^}]*if \(!response\?\.ok[^;]+throw [^;]+;\s*window\.localStorage\.setItem\(ONBOARDING_NAME_SENT_STORAGE_KEY, "true"\)[^}]*\} catch \(error\) \{[^}]*removeItem\(ONBOARDING_NAME_SENT_STORAGE_KEY\)/u);
 const cachedPromptSentBody = frontend.match(/function loadCachedNamePromptSent\(\) \{([\s\S]*?)\n\}/u)?.[1] ?? "";
+assert.match(cachedPromptSentBody, /getItem\(ONBOARDING_NAME_SENT_STORAGE_KEY\) === "true"/u);
 assert.doesNotMatch(cachedPromptSentBody, /loadCachedOnboardingName|ONBOARDING_NAME_STORAGE_KEY/u, "frontend retry state must depend only on the post-success marker");
 
 for (const source of [backendLlm, swiftHome, androidMain, frontend]) {

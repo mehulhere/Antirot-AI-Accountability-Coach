@@ -35,7 +35,7 @@ async function chat(baseUrl, token, message) {
             break;
         } catch (error) {
             const text = error instanceof Error ? error.message : String(error);
-            const canRetry = /502 Bad Gateway|503 Service Unavailable|upstream service temporarily unavailable|429 Too Many Requests|UNAVAILABLE|TimedOut|timeout|RESOURCE_EXHAUSTED|quota exceeded|LLM API request failed|Connection reset|Token request failed/iu.test(text);
+            const canRetry = [429, 502, 503].includes(error.status) || /another turn for this user is already processing|502 Bad Gateway|503 Service Unavailable|upstream service temporarily unavailable|429 Too Many Requests|UNAVAILABLE|TimedOut|timeout|RESOURCE_EXHAUSTED|quota exceeded|LLM API request failed|Connection reset|Token request failed/iu.test(text);
             if (!canRetry || attempt >= retryDelaysMs.length) {
                 throw error;
             }
@@ -52,16 +52,18 @@ async function chat(baseUrl, token, message) {
 }
 
 function assertPlannedTaskWithEstimate(content, taskPattern, durationPattern, detail) {
-    assert.match(
-        content,
-        taskPattern,
-        `Expected planned task in tasks.md for ${detail}.\nTasks content:\n${content}`
-    );
-    assert.match(
-        content,
-        durationPattern,
-        `Expected estimated duration in tasks.md for ${detail}.\nTasks content:\n${content}`
-    );
+    const lines = content.split(/\r?\n/u);
+    assert.ok(lines.some((line) => /^\s*[-*] \[(?!\s*x\s*\])[^\]]*\]/iu.test(line)
+        && taskPattern.test(line) && durationPattern.test(line)),
+        "Expected task and estimate in the same active entry for " + detail);
+}
+
+async function sessionSeries(baseUrl, fixture) {
+    const alarms = await api(baseUrl,
+        `/v1/alarms/pending?deviceId=${encodeURIComponent(fixture.deviceId)}&preview=true&limit=200`,
+        { headers: authHeaders(fixture.deviceToken) });
+    assert.ok(alarms[0]?.seriesId);
+    return alarms[0].seriesId;
 }
 
 async function main() {
@@ -95,6 +97,7 @@ async function main() {
         assertState(startResult.snapshot, "working");
         assertAlarmFamily(startResult.snapshot, "session_alarm");
 
+        const originalSeries = await sessionSeries(backend.baseUrl, miscFixture);
         const reply = await chat(
             backend.baseUrl,
             miscFixture.deviceToken,
@@ -104,6 +107,8 @@ async function main() {
         const state = await snapshot(backend.baseUrl, miscFixture.userId, miscFixture.deviceId);
         assertState(state, "working");
         assertAlarmFamily(state, "session_alarm");
+        assert.deepEqual(state.runtimeState, startResult.snapshot.runtimeState);
+        assert.equal(await sessionSeries(backend.baseUrl, miscFixture), originalSeries);
 
         const tasks = await getMemory(backend.baseUrl, miscFixture.deviceToken, "tasks");
         const misc = await getMemory(backend.baseUrl, miscFixture.deviceToken, "miscellaneous_todo");
@@ -113,6 +118,7 @@ async function main() {
             /order printer paper/iu,
             `Expected remembered side task in miscellaneous_todo.md.\nReply: ${reply}\nMisc content:\n${misc.content}`
         );
+        assert.match(tasks.content, /Write backend userflow tests/iu);
         assert.doesNotMatch(
             tasks.content,
             /order printer paper/iu,
@@ -134,6 +140,7 @@ async function main() {
         });
         assert.equal(midStartResult.ok, true, midStartResult.result);
 
+        const midSeries = await sessionSeries(backend.baseUrl, midSessionFixture);
         const midReply = await chat(
             backend.baseUrl,
             midSessionFixture.deviceToken,
@@ -143,13 +150,15 @@ async function main() {
         const midState = await snapshot(backend.baseUrl, midSessionFixture.userId, midSessionFixture.deviceId);
         assertState(midState, "working");
         assertAlarmFamily(midState, "session_alarm");
+        assert.deepEqual(midState.runtimeState, midStartResult.snapshot.runtimeState);
+        assert.equal(await sessionSeries(backend.baseUrl, midSessionFixture), midSeries);
 
         const midTasks = await getMemory(backend.baseUrl, midSessionFixture.deviceToken, "tasks");
         const midMisc = await getMemory(backend.baseUrl, midSessionFixture.deviceToken, "miscellaneous_todo");
         assertPlannedTaskWithEstimate(
             midTasks.content,
             /draft (?:the )?onboarding qa notes/iu,
-            /\b(?:2\s*h(?:ours?)?|120\s*min(?:ute)?s?)\b/iu,
+            /\b(?:2\s*h(?:ours?|rs?)?|120\s*m(?:in(?:ute)?s?)?)\b/iu,
             `mid-session task add\nReply: ${midReply}`
         );
         assert.doesNotMatch(
@@ -183,12 +192,15 @@ async function main() {
             "Add the next planned task: review the launch checklist for 1.5 hours."
         );
 
+        const afterState = await snapshot(backend.baseUrl, afterSessionFixture.userId, afterSessionFixture.deviceId);
+        assertState(afterState, "idle");
+        assertAlarmFamily(afterState, "idle_alarm");
         const afterTasks = await getMemory(backend.baseUrl, afterSessionFixture.deviceToken, "tasks");
         const afterMisc = await getMemory(backend.baseUrl, afterSessionFixture.deviceToken, "miscellaneous_todo");
         assertPlannedTaskWithEstimate(
             afterTasks.content,
             /review the launch checklist/iu,
-            /\b(?:1\.5\s*h(?:ours?)?|90\s*min(?:ute)?s?)\b/iu,
+            /\b(?:1\.5\s*h(?:ours?|rs?)?|90\s*m(?:in(?:ute)?s?)?)\b/iu,
             `post-session task add\nReply: ${afterReply}`
         );
         assert.doesNotMatch(

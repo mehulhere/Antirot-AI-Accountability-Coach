@@ -1,6 +1,7 @@
 package com.mehulhere.antirot;
 
-import android.app.NotificationManager;
+import android.os.Handler;
+import android.os.Looper;
 import android.content.Context;
 import android.content.Intent;
 import android.media.MediaPlayer;
@@ -19,7 +20,20 @@ import java.util.HashSet;
 import java.util.Set;
 
 public class AlarmActivity extends android.app.Activity {
-    private static final Set<String> OPEN_ALARM_IDS = new HashSet<>();
+    private static final Set<AlarmJob> OPEN_ALARMS = new HashSet<>();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable checkAlarm = new Runnable() {
+        @Override public void run() {
+            if (!resumed) return;
+            if (!scheduler.isTracked(alarm)) {
+                stopSound();
+                finish();
+                return;
+            }
+            handler.postDelayed(this, Math.max(1L, Math.min(1000L, alarm.expiresAtMillis - System.currentTimeMillis())));
+        }
+    };
+    private AlarmScheduler scheduler;
     private MediaPlayer player;
     private AlarmJob alarm;
     private boolean actionInProgress;
@@ -35,10 +49,12 @@ public class AlarmActivity extends android.app.Activity {
                         WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         );
         alarm = AlarmReceiver.fromIntent(getIntent());
-        if (!new AlarmScheduler(this).isTracked(alarm) || !OPEN_ALARM_IDS.add(alarm.id)) {
+        scheduler = new AlarmScheduler(this);
+        if (!scheduler.isTracked(alarm) || OPEN_ALARMS.stream().anyMatch(alarm::sameSchedule)) {
             finish();
             return;
         }
+        OPEN_ALARMS.add(alarm);
         ownsAlarm = true;
         setContentView(buildView());
     }
@@ -46,17 +62,19 @@ public class AlarmActivity extends android.app.Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!ownsAlarm || !new AlarmScheduler(this).isTracked(alarm)) {
+        if (!ownsAlarm || !scheduler.isTracked(alarm)) {
             finish();
             return;
         }
         resumed = true;
+        handler.post(checkAlarm);
         if (!actionInProgress) startSound();
     }
 
     @Override
     protected void onPause() {
         resumed = false;
+        handler.removeCallbacks(checkAlarm);
         stopSound();
         super.onPause();
     }
@@ -64,7 +82,7 @@ public class AlarmActivity extends android.app.Activity {
     @Override
     protected void onDestroy() {
         stopSound();
-        if (ownsAlarm) OPEN_ALARM_IDS.remove(alarm.id);
+        if (ownsAlarm) OPEN_ALARMS.remove(alarm);
         super.onDestroy();
     }
 
@@ -119,7 +137,6 @@ public class AlarmActivity extends android.app.Activity {
 
     private void finishWithAction(String action, int minutes) {
         if (actionInProgress) return;
-        AlarmScheduler scheduler = new AlarmScheduler(this);
         if (!scheduler.isTracked(alarm)) {
             finish();
             return;
@@ -140,48 +157,63 @@ public class AlarmActivity extends android.app.Activity {
             finish();
             return;
         }
-        NotificationManager manager = getSystemService(NotificationManager.class);
-        if (manager != null) {
-            manager.cancel(alarm.id.hashCode());
-        }
         AntirotApiClient api = new AntirotApiClient(this);
-        api.acknowledge(alarm.id, action, minutes, message -> runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed() || !api.isCurrentSession(this) || !scheduler.isTracked(alarm)) {
+        api.acknowledge(alarm.id, action, minutes, (inactive, failure) -> runOnUiThread(() -> {
+            if (failure == null) {
+                scheduler.runInCurrentSession(api, () -> {
+                    if (inactive) {
+                        if (scheduler.isTracked(alarm)) scheduler.cancelAlarm(alarm.id);
+                    } else {
+                        scheduler.cancelGeneration(alarm);
+                    }
+                    reconcileAfterAction();
+                });
+                if (!isDestroyed() && !isFinishing()) {
+                    if (inactive) Toast.makeText(this, "Alarm no longer active", Toast.LENGTH_SHORT).show();
+                    finish();
+                }
+                return;
+            }
+            if (isFinishing() || isDestroyed()) return;
+            if (!api.isCurrentSession(this) || !scheduler.isTracked(alarm)) {
                 finish();
                 return;
             }
-            if (message.startsWith("🔴 FALLBACK:")) {
-                Toast.makeText(this, "Alarm action failed; tap again to retry. " + message, Toast.LENGTH_LONG).show();
-                actionInProgress = false;
-                startSound();
-                return;
-            }
-            scheduler.runInCurrentSession(api, () -> scheduler.cancelSeries(java.util.Collections.singleton(alarm.seriesId)));
-            reconcileAfterAction();
+            Toast.makeText(this, "Alarm action failed; tap again to retry. " + failure, Toast.LENGTH_LONG).show();
+            actionInProgress = false;
+            startSound();
         }));
     }
 
     private void reconcileAfterAction() {
-        AlarmSyncWorker.runNow(this);
-        finish();
+        AlarmSyncWorker.runNow(getApplicationContext());
     }
 
     private void startSound() {
         if (!resumed || player != null) return;
         try {
-            player = MediaPlayer.create(this, NotificationHelper.alarmSound(this, alarm.severity));
-            if (player != null) {
-                player.setLooping(!"normal".equals(alarm.severity));
-                player.start();
+            play(NotificationHelper.alarmSound(this, alarm.severity));
+        } catch (RuntimeException error) {
+            stopSound();
+            try {
+                play(NotificationHelper.bundledAlarmSound(this, alarm.severity));
+                Toast.makeText(this, "Selected alarm sound unavailable. Playing bundled sound.", Toast.LENGTH_LONG).show();
+            } catch (RuntimeException fallback) {
+                stopSound();
+                Toast.makeText(this, "Alarm audio unavailable. Visual alarm only.", Toast.LENGTH_LONG).show();
             }
-        } catch (Exception error) {
-            System.err.println("🔴 FALLBACK: alarm playback failed - Reason: " + error.getMessage() + " - Impact: visual alarm only");
         }
+    }
+
+    private void play(android.net.Uri sound) {
+        player = MediaPlayer.create(this, sound);
+        if (player == null) throw new IllegalStateException("Alarm audio unavailable");
+        player.setLooping(!"normal".equals(alarm.severity));
+        player.start();
     }
 
     private void stopSound() {
         if (player != null) {
-            player.stop();
             player.release();
             player = null;
         }

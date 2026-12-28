@@ -3,7 +3,8 @@ import dns from "node:dns";
 import fs from "node:fs";
 import path from "node:path";
 
-import { criteria, diagnosticCriteria, validateJudgement } from "./llm-judge-rubric.mjs";
+import { activeCaseIds, validTranscript, writeCheckpoint } from "./backend-userflow-test-lib.mjs";
+import { criteria, diagnosticCriteria, validateJudgement, validScore } from "./llm-judge-rubric.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const progressPath = path.join(repoRoot, ".antirot/llm-regression-progress.json");
@@ -23,6 +24,9 @@ const expectedCaseCount = Number(process.env.ANTIROT_LLM_REGRESSION_CASE_COUNT |
 const expectedFinalCaseIndex = Number(process.env.ANTIROT_LLM_REGRESSION_FINAL_CASE_INDEX || 33);
 const retryDelaysMs = [2_000, 5_000, 10_000];
 
+assert.ok([minOverall, minDimension, minNonRoboticConversation, minNotBoring].every(validScore),
+    "Judge thresholds must be numbers from 1 to 10");
+
 if (!judgeApiKey.trim()) {
     throw new Error("CROF_API_KEY or ANTIROT_JUDGE_API_KEY is required for LLM judge quality tests.");
 }
@@ -35,6 +39,8 @@ function loadTranscript() {
     const progress = JSON.parse(fs.readFileSync(progressPath, "utf8"));
     assert.equal(progress.lastPassed, expectedFinalCaseIndex, `LLM regression must pass through LLM-${String(expectedFinalCaseIndex).padStart(2, "0")} before judging output quality.`);
     assert.equal(progress.transcript?.length, expectedCaseCount, `LLM regression transcript must contain exactly ${expectedCaseCount} cases.`);
+    const ids = activeCaseIds.filter((id) => id <= expectedFinalCaseIndex);
+    assert.ok(validTranscript(progress.transcript, ids), "Invalid or out-of-order LLM transcript");
     return progress.transcript;
 }
 
@@ -118,7 +124,7 @@ async function judge(entry, correctionNote = "") {
     };
 
     let response;
-    let lastError;
+    let text;
     for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
@@ -132,59 +138,53 @@ async function judge(entry, correctionNote = "") {
                 body: JSON.stringify(payload),
                 signal: controller.signal
             });
-            clearTimeout(timeout);
+            text = await response.text();
+            if (response.status === 429 || response.status >= 500) {
+                throw new Error("Judge request failed HTTP " + response.status);
+            }
             break;
         } catch (error) {
             clearTimeout(timeout);
-            lastError = error;
             if (attempt >= retryDelaysMs.length) {
                 throw error;
             }
             const delayMs = retryDelaysMs[attempt];
             console.log(`Judge request failed for ${entry.id}; retrying after ${Math.round(delayMs / 1000)}s: ${error instanceof Error ? error.message : String(error)}`);
             await new Promise((resolve) => setTimeout(resolve, delayMs));
+        } finally {
+            clearTimeout(timeout);
         }
     }
 
-    if (!response) {
-        throw lastError;
-    }
-
-    const text = await response.text();
-    if (!response.ok) {
-        throw new Error(`Judge request failed HTTP ${response.status}: ${text}`);
-    }
+    if (!response.ok) throw new Error("Judge request failed HTTP " + response.status);
 
     let body;
     try {
         body = JSON.parse(text);
-    } catch (error) {
-        throw new Error(`Judge returned non-JSON response body: ${text}\n${error}`);
+    } catch {
+        throw new Error("Judge returned a non-JSON response");
     }
 
-    const content = body.choices?.[0]?.message?.content;
+    const content = body?.choices?.[0]?.message?.content;
     if (typeof content !== "string") {
-        throw new Error(`Judge response missing message content: ${text}`);
+        throw new Error("Judge response missing message content");
     }
 
     return normalizeJudgeResult(parseJudgeContent(content, entry));
 }
 
 function missingScoreCriteria(result) {
-    if (!result || typeof result.scores !== "object" || result.scores === null) {
-        return [...criteria];
-    }
-    return criteria.filter((criterion) => !Number.isFinite(Number(result.scores[criterion])));
+    const missing = criteria.filter((criterion) => !validScore(result.scores?.[criterion]));
+    if (!validScore(result.overall)) missing.push("overall");
+    if (!["pass", "fail"].includes(result.verdict)) missing.push("verdict");
+    return missing;
 }
 
 function normalizeJudgeResult(result) {
-    if (Array.isArray(result.issues)) {
-        return result;
-    }
-    return {
-        ...result,
-        issues: result.issue ? [String(result.issue)] : []
-    };
+    if (!result || typeof result !== "object" || Array.isArray(result)) return { issues: [] };
+    const issues = Array.isArray(result.issues) ? result.issues : [];
+    if (result.issue && !issues.includes(result.issue)) issues.push(String(result.issue));
+    return { ...result, issues };
 }
 
 function parseJudgeContent(content, entry) {
@@ -199,11 +199,11 @@ function parseJudgeContent(content, entry) {
                 return JSON.parse(trimmed.slice(start, end + 1));
             } catch {
                 writeRawJudgeResponse(entry, content);
-                throw new Error(`Judge content had JSON-like text but was not parseable: ${content}`);
+                throw new Error(`Judge content had JSON-like text but was not parseable`);
             }
         }
         writeRawJudgeResponse(entry, content);
-        throw new Error(`Judge content was not parseable JSON: ${content}`);
+        throw new Error(`Judge content was not parseable JSON`);
     }
 }
 
@@ -220,7 +220,7 @@ function manualReviewItem({ entry, result, validation }) {
         label: entry.label,
         overall: result.overall,
         lowScores: validation.lowScores,
-        issue: result.issue ?? (result.issues ?? []).join("; "),
+        issue: result.issues.join("; "),
         improvement: result.improvement ?? "",
         expectedState: entry.expectedState ?? null,
         manualReviewFocus: entry.manualReviewFocus ?? null,
@@ -275,14 +275,19 @@ async function main() {
 
     console.log(`LLM judge: model=${judgeModel} effort=${judgeEffortLevel} baseUrl=${judgeBaseUrl} cases=${transcript.length}`);
 
+    const outputPath = path.join(repoRoot, ".antirot/llm-judge-quality-report.json");
+    const recordPartial = () => writeCheckpoint(outputPath, {
+        complete: false, expected: transcript.length, judgeModel, results
+    });
+    recordPartial();
     for (const entry of transcript) {
         let result = await judge(entry);
         const missingCriteria = missingScoreCriteria(result);
         if (missingCriteria.length > 0) {
-            console.log(`Judge omitted ${missingCriteria.join(", ")} for ${entry.id}; requesting one schema correction.`);
+            console.log(`Judge returned missing or invalid fields ${missingCriteria.join(", ")} for ${entry.id}; requesting one schema correction.`);
             result = await judge(
                 entry,
-                `Your previous response omitted these required numeric scores: ${missingCriteria.join(", ")}. Return the complete JSON shape with every score present.`
+                `Your previous response had missing or invalid fields: ${missingCriteria.join(", ")}. Return the complete JSON shape with numeric scores from 1 to 10 and a pass or fail verdict.`
             );
         }
         const validation = validateJudgement(entry, result, {
@@ -292,32 +297,30 @@ async function main() {
             minNotBoring
         });
         results.push({ entry, result, validation });
+        recordPartial();
         const status = validation.pass ? "PASS" : "FAIL";
         console.log(`${status} ${entry.id} ${entry.label} overall=${result.overall} issues=${(result.issues ?? []).join("; ")}`);
     }
 
     const failures = results.filter((item) => !item.validation.pass);
-    const outputPath = path.join(repoRoot, ".antirot/llm-judge-quality-report.json");
     const manualReviewPath = path.join(repoRoot, ".antirot/llm-judge-manual-review.md");
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-    fs.writeFileSync(
-        outputPath,
-        `${JSON.stringify({
-            judgedAt: new Date().toISOString(),
-            judgeBaseUrl,
-            judgeModel,
-            judgeEffortLevel,
-            judgeMaxTokens,
-            minOverall,
-            minDimension,
-            minNonRoboticConversation,
-            minNotBoring,
-            diagnosticCriteria: [...diagnosticCriteria],
-            manualReviewRequired: failures.length > 0,
-            manualReview: failures.map(manualReviewItem),
-            results
-        }, null, 2)}\n`
-    );
+    writeCheckpoint(outputPath, {
+        complete: true,
+        judgedAt: new Date().toISOString(),
+        judgeBaseUrl,
+        judgeModel,
+        judgeEffortLevel,
+        judgeMaxTokens,
+        minOverall,
+        minDimension,
+        minNonRoboticConversation,
+        minNotBoring,
+        diagnosticCriteria: [...diagnosticCriteria],
+        manualReviewRequired: failures.length > 0,
+        manualReview: failures.map(manualReviewItem),
+        results
+    });
     console.log(`Judge report written: ${outputPath}`);
     writeManualReviewMarkdown(manualReviewPath, failures);
     console.log(`Manual review report written: ${manualReviewPath}`);

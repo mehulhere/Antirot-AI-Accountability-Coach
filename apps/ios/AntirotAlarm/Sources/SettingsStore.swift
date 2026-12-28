@@ -4,20 +4,8 @@ import Foundation
 final class SettingsStore: ObservableObject {
     nonisolated static let defaultServerURL = "https://api.antirot.org"
 
-    @Published var serverURL: String {
-        didSet { defaults.set(serverURL, forKey: Keys.serverURL) }
-    }
-
-    @Published var apiToken: String {
-        didSet {
-            do {
-                try tokenStore.save(apiToken)
-                defaults.removeObject(forKey: Keys.apiToken)
-            } catch {
-                print("🔴 FALLBACK: secure token write failed - Reason: \(error.localizedDescription) - Impact: authentication may not persist after app restart")
-            }
-        }
-    }
+    @Published private(set) var serverURL: String
+    @Published private(set) var apiToken: String
 
     @Published var deviceId: String {
         didSet { defaults.set(deviceId, forKey: Keys.deviceId) }
@@ -27,7 +15,7 @@ final class SettingsStore: ObservableObject {
         didSet { defaults.set(userId, forKey: Keys.userId) }
     }
 
-    @Published var registered: Bool {
+    @Published private(set) var registered: Bool {
         didSet { defaults.set(registered, forKey: Keys.registered) }
     }
 
@@ -68,25 +56,37 @@ final class SettingsStore: ObservableObject {
         self.defaults = defaults
         self.tokenStore = tokenStore
         let storedDeviceId = defaults.string(forKey: Keys.deviceId) ?? UUID().uuidString
-        let legacyToken = defaults.string(forKey: Keys.apiToken) ?? ""
-        let secureToken: String
-        do {
-            secureToken = try tokenStore.load()
-        } catch {
-            secureToken = ""
-            print("🔴 FALLBACK: secure token read failed - Reason: \(error.localizedDescription) - Impact: the user may need to sign in again")
+        var restoredToken = ""
+        var storageUnavailable = false
+        if !defaults.bool(forKey: SecureTokenStore.inactiveKey) {
+            do {
+                let secure = try tokenStore.load()
+                if Self.hasToken(secure) {
+                    restoredToken = secure
+                } else if let legacy = defaults.string(forKey: Keys.apiToken), Self.hasToken(legacy) {
+                    try tokenStore.save(legacy)
+                    restoredToken = legacy
+                }
+                defaults.removeObject(forKey: Keys.apiToken)
+            } catch {
+                // A failed read is not evidence that the secure slot is empty.
+                storageUnavailable = true
+                print("🔴 FALLBACK: secure credential unavailable - restoration deferred until retry")
+            }
         }
         self.serverURL = Self.normalizedServerURL(defaults.string(forKey: Keys.serverURL))
-        self.apiToken = secureToken.isEmpty ? legacyToken : secureToken
+        self.apiToken = restoredToken
         self.deviceId = storedDeviceId
         self.userId = defaults.string(forKey: Keys.userId) ?? "admin"
-        self.registered = defaults.bool(forKey: Keys.registered)
+        self.registered = !restoredToken.isEmpty && defaults.bool(forKey: Keys.registered)
+        if restoredToken.isEmpty && !storageUnavailable {
+            defaults.set(false, forKey: Keys.registered)
+        }
         self.alarmSoundName = defaults.string(forKey: Keys.alarmSoundName) ?? ""
         self.alarmSoundMode = defaults.string(forKey: Keys.alarmSoundMode) ?? AlarmSoundMode.automatic.rawValue
         self.pushToken = PushTokenStore.currentToken(defaults: defaults)
         self.onboardingName = defaults.string(forKey: Keys.onboardingName) ?? ""
-        self.onboardingNameSent = defaults.bool(forKey: Keys.onboardingNameSent)
-            || !(defaults.string(forKey: Keys.onboardingName) ?? "").isEmpty
+        self.onboardingNameSent = Self.hasSubmittedName(defaults: defaults)
         if defaults.object(forKey: Keys.autoSnapshotOnStop) == nil {
             defaults.set(true, forKey: Keys.autoSnapshotOnStop)
         }
@@ -94,16 +94,8 @@ final class SettingsStore: ObservableObject {
         if defaults.string(forKey: Keys.deviceId) == nil {
             defaults.set(storedDeviceId, forKey: Keys.deviceId)
         }
-        if secureToken.isEmpty, !legacyToken.isEmpty {
-            do {
-                try tokenStore.save(legacyToken)
-                defaults.removeObject(forKey: Keys.apiToken)
-            } catch {
-                print("🔴 FALLBACK: legacy token migration failed - Reason: \(error.localizedDescription) - Impact: authentication remains in UserDefaults until migration succeeds")
-            }
-        } else {
-            defaults.removeObject(forKey: Keys.apiToken)
-        }
+        if storageUnavailable { statusMessage = "Could not restore sign-in. Unlock and reopen the app." }
+        if registered { statusMessage = "Registered" }
         self.pushTokenObserver = NotificationCenter.default.addObserver(
             forName: .antirotPushTokenDidChange,
             object: nil,
@@ -135,16 +127,99 @@ final class SettingsStore: ObservableObject {
         defaults.string(forKey: Keys.deviceId) == id
     }
 
+    private static func hasToken(_ token: String) -> Bool {
+        !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    enum SessionError: LocalizedError {
+        case invalidResponse, storage, changed, invalidServer
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidServer: return "Enter a valid remote server URL."
+            case .invalidResponse: return "Registration did not return a usable session."
+            case .storage: return "Could not save credentials securely. Please try again."
+            case .changed: return "Connection settings changed. Please try again."
+            }
+        }
+    }
+
+    private func persistToken(_ token: String) throws {
+        do {
+            if token.isEmpty {
+                try tokenStore.clear()
+            } else {
+                try tokenStore.save(token)
+            }
+        } catch {
+            throw SessionError.storage
+        }
+        defaults.removeObject(forKey: Keys.apiToken)
+        defaults.removeObject(forKey: SecureTokenStore.inactiveKey)
+        apiToken = token
+    }
+
+    func completeRegistration(ok: Bool, token: String?, user: String? = nil, message: String?) throws {
+        guard ok, Self.hasToken(token ?? apiToken) else {
+            registered = false
+            statusMessage = "Registration failed"
+            throw SessionError.invalidResponse
+        }
+        if let token {
+            do {
+                try persistToken(token)
+            } catch {
+                registered = false
+                statusMessage = error.localizedDescription
+                throw error
+            }
+        }
+        if let user { userId = user }
+        registered = true
+        statusMessage = message ?? "Registered as \(deviceId)"
+    }
+
+    func applyConnection(server: String, token: String) throws {
+        guard let endpoint = Self.remoteServerURL(server) else { throw SessionError.invalidServer }
+        let changedServer = endpoint != effectiveServerURL
+        guard changedServer || token != apiToken else { return }
+
+        // An unchanged credential belongs to the old server. Keep it out of all readers.
+        if changedServer && token == apiToken {
+            defaults.set(true, forKey: SecureTokenStore.inactiveKey)
+            apiToken = ""
+        } else {
+            try persistToken(Self.hasToken(token) ? token : "")
+        }
+        registered = false
+        statusMessage = "Connection changed. Sign in again."
+        defaults.set(endpoint, forKey: Keys.serverURL)
+        serverURL = endpoint
+    }
+
     func resetBackendSession() {
-        serverURL = Self.defaultServerURL
+        registered = false
+        defaults.set(true, forKey: SecureTokenStore.inactiveKey)
+        defaults.removeObject(forKey: Keys.apiToken)
         apiToken = ""
+        do {
+            try tokenStore.clear()
+        } catch {
+            print("🔴 FALLBACK: secure credential removal failed - previous credential disabled locally")
+        }
+        serverURL = Self.defaultServerURL
+        defaults.set(serverURL, forKey: Keys.serverURL)
         deviceId = UUID().uuidString
         userId = "admin"
         PushTokenStore.clear(defaults: defaults)
         pushToken = ""
-        registered = false
         statusMessage = "Not registered"
         resetOnboardingNamePrompt()
+    }
+
+    static func hasSubmittedName(defaults: UserDefaults) -> Bool {
+        (defaults.object(forKey: Keys.onboardingNameSent) as? Bool)
+            ?? !(defaults.string(forKey: Keys.onboardingName) ?? "").isEmpty
     }
 
     func resetOnboardingNamePrompt() {
@@ -153,25 +228,29 @@ final class SettingsStore: ObservableObject {
     }
 
     static func normalizedServerURL(_ value: String?) -> String {
+        remoteServerURL(value) ?? defaultServerURL
+    }
+
+    private static func remoteServerURL(_ value: String?) -> String? {
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard
             !trimmed.isEmpty,
             var components = URLComponents(string: trimmed),
             let scheme = components.scheme?.lowercased(),
             ["http", "https"].contains(scheme),
-            let host = components.host?.lowercased()
+            let host = components.host?.lowercased(), !host.isEmpty
         else {
-            return defaultServerURL
+            return nil
         }
-        if ["localhost", "127.0.0.1", "0.0.0.0", "::1"].contains(host) {
-            return defaultServerURL
+        if ["localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"].contains(host) {
+            return nil
         }
         components.scheme = scheme
         components.host = host
         components.path = ""
         components.query = nil
         components.fragment = nil
-        return components.url?.absoluteString ?? defaultServerURL
+        return components.url?.absoluteString
     }
 
     private enum Keys {

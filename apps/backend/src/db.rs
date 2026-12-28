@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use rustls::{ClientConfig, RootCertStore};
-use tokio_postgres::config::Host;
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{Config as PgConfig, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
@@ -92,30 +92,46 @@ pub(crate) async fn lock_account<C: tokio_postgres::GenericClient + Sync>(
     Ok(())
 }
 
-pub async fn create_pool(database_url: &str) -> Result<Pool> {
-    let pg_config: PgConfig = database_url
-        .parse()
-        .context("DATABASE_URL must be a valid Postgres connection string")?;
-    let manager_config = ManagerConfig {
-        recycling_method: RecyclingMethod::Fast,
-    };
-    let remote = pg_config.get_hosts().iter().any(|host| match host {
+fn configure_postgres_tls(config: &mut PgConfig) -> Result<Option<MakeRustlsConnect>> {
+    let remote_host = config.get_hosts().iter().any(|host| match host {
         Host::Tcp(host) => {
             host != "localhost"
                 && host
                     .parse::<std::net::IpAddr>()
                     .map_or(true, |address| !address.is_loopback())
         }
+        #[cfg(unix)]
         Host::Unix(_) => false,
     });
-    let manager = if remote {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls = MakeRustlsConnect::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        );
+    if !remote_host && config.get_hostaddrs().iter().all(|ip| ip.is_loopback()) {
+        return Ok(None);
+    }
+
+    // tokio-postgres routes to hostaddr but uses host for certificate verification.
+    if config.get_hosts().is_empty() {
+        for ip in config.get_hostaddrs().to_vec() {
+            config.host(ip.to_string());
+        }
+    }
+    config.ssl_mode(SslMode::Require);
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let tls = ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Some(MakeRustlsConnect::new(tls)))
+}
+
+pub async fn create_pool(database_url: &str) -> Result<Pool> {
+    let mut pg_config: PgConfig = database_url
+        .parse()
+        .context("DATABASE_URL must be a valid Postgres connection string")?;
+    let manager_config = ManagerConfig {
+        recycling_method: RecyclingMethod::Fast,
+    };
+    let manager = if let Some(tls) = configure_postgres_tls(&mut pg_config)? {
         Manager::from_config(pg_config, tls, manager_config)
     } else {
         Manager::from_config(pg_config, NoTls, manager_config)
@@ -228,6 +244,55 @@ pub async fn migrate(pool: &Pool) -> Result<()> {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn remote_postgres_requires_tls_and_preserves_explicit_hosts() {
+        for dsn in [
+            "postgres://db.example.invalid/test",
+            "host=192.0.2.1 sslmode=disable",
+            "host=localhost hostaddr=192.0.2.1 sslmode=prefer",
+            "host=db.example.invalid hostaddr=127.0.0.1",
+            "host=localhost,db.example.invalid",
+        ] {
+            let mut config: PgConfig = dsn.parse().unwrap();
+            let hosts = config.get_hosts().to_vec();
+            assert!(configure_postgres_tls(&mut config).unwrap().is_some());
+            assert_eq!(config.get_ssl_mode(), SslMode::Require);
+            assert_eq!(config.get_hosts(), hosts);
+        }
+    }
+
+    #[test]
+    fn address_only_postgres_verifies_each_ip_in_order() {
+        let mut config: PgConfig = "hostaddr=127.0.0.1,2001:db8::1 sslmode=disable"
+            .parse()
+            .unwrap();
+        assert!(configure_postgres_tls(&mut config).unwrap().is_some());
+        assert_eq!(config.get_ssl_mode(), SslMode::Require);
+        assert_eq!(
+            config.get_hosts(),
+            &[
+                Host::Tcp("127.0.0.1".into()),
+                Host::Tcp("2001:db8::1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn local_postgres_keeps_existing_transport_settings() {
+        for dsn in [
+            "host=localhost",
+            "host=127.0.0.2,::1 sslmode=disable",
+            "hostaddr=::1",
+            #[cfg(unix)]
+            "host=/var/run/postgresql",
+        ] {
+            let mut config: PgConfig = dsn.parse().unwrap();
+            let mode = config.get_ssl_mode();
+            assert!(configure_postgres_tls(&mut config).unwrap().is_none());
+            assert_eq!(config.get_ssl_mode(), mode);
+        }
+    }
 
     #[test]
     fn migration_plan_baselines_existing_schema_without_replaying_baseline() {

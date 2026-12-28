@@ -137,7 +137,7 @@ struct TaskBoardView: View {
 
         if scopedItems.isEmpty {
             taskListSurface(items: [], emptyMessage: emptyText)
-        } else if !items.isEmpty {
+        } else if !items.isEmpty || (selectedScope == .done && totalFocusMinutes > 0) {
             taskListSurface(items: items, emptyMessage: nil)
         }
     }
@@ -149,7 +149,7 @@ struct TaskBoardView: View {
                     .font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.arTextPrimary)
                 Spacer()
-                if totalFocusMinutes > 0 {
+                if selectedScope == .done, totalFocusMinutes > 0 {
                     Text("\(focusMinutesText) logged")
                         .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(.arAccent)
@@ -179,7 +179,9 @@ struct TaskBoardView: View {
 
     private var addTaskButton: some View {
         Button {
-            coach.draft = "Add a new task."
+            if coach.draft.isEmpty {
+                coach.draft = "Add a new task."
+            }
             navigation.selectedScreen = .coach
         } label: {
             Label("Add task with Coach", systemImage: "plus")
@@ -343,15 +345,21 @@ enum TaskBoardPresentation {
     }
 
     static func totalRecordedMinutes(items: [TaskBoardItem]) -> Int {
-        items.compactMap { recordedMinutes(from: $0.detail) }.reduce(0, +)
+        items.reduce(0) { total, item in
+            guard let minutes = recordedMinutes(from: item.detail),
+                  minutes <= Int.max - total else { return total }
+            return total + minutes
+        }
     }
 
     private static func estimatedMinutes(from detail: String?) -> Int? {
         firstInteger(in: detail, pattern: #"Estimated\s+(\d+)\s+minutes"#)
     }
 
-    private static func recordedMinutes(from detail: String?) -> Int? {
-        firstInteger(in: detail, pattern: #"(\d+)\s+actual\s+mins"#)
+    static func recordedMinutes(from detail: String?) -> Int? {
+        guard let minutes = firstInteger(in: detail, pattern: #"^(\d+)\s+actual\s+mins\b"#),
+              (1...1440).contains(minutes) else { return nil }
+        return minutes
     }
 
     private static func firstInteger(in detail: String?, pattern: String) -> Int? {
@@ -487,12 +495,14 @@ enum TaskBoardParser {
             if text.hasPrefix("session_start:") {
                 lastStartedTask = parseWorkLogTask(text)
             } else if text.hasPrefix("session_end:") {
+                guard TaskBoardPresentation.recordedMinutes(from: cleanWorkLogDetail(text)) != nil else { continue }
                 // A session can span two daily logs. New end records carry their own title.
                 var recordedTitle: String?
                 if let marker = text.range(of: "% task: "),
                    let time = text.range(of: " at ", options: .backwards),
                    marker.upperBound < time.lowerBound {
-                    recordedTitle = String(text[marker.upperBound..<time.lowerBound])
+                    let title = cleanTaskTitle(String(text[marker.upperBound..<time.lowerBound]))
+                    recordedTitle = title.isEmpty ? nil : title
                     text.removeSubrange(text.index(after: marker.lowerBound)..<time.lowerBound)
                 }
                 let title = recordedTitle ?? lastStartedTask ?? "Completed work session"

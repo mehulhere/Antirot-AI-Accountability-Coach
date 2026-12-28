@@ -23,16 +23,29 @@ final class APIClientTests: XCTestCase {
     func testConcurrentPollsFinishInOrderAcrossSuspensions() async {
         let queue = AlarmPollQueue()
         var events: [String] = []
-        let first = Task {
+        let leased = expectation(description: "First poll started")
+        let queued = expectation(description: "Second poll submitted")
+        let finished = expectation(description: "Both polls finished")
+        finished.expectedFulfillmentCount = 2
+        let gate = AsyncStream<Void>.makeStream()
+        Task {
             await queue.run {
                 events.append("lease")
-                try? await Task.sleep(nanoseconds: 20_000_000)
+                leased.fulfill()
+                for await _ in gate.stream { break }
                 events.append("schedule")
             }
+            finished.fulfill()
         }
-        while events.isEmpty { await Task.yield() }
-        await queue.run { events.append("cancel") }
-        await first.value
+        await fulfillment(of: [leased], timeout: 2)
+        Task {
+            queued.fulfill()
+            await queue.run { events.append("cancel") }
+            finished.fulfill()
+        }
+        await fulfillment(of: [queued], timeout: 2)
+        gate.continuation.finish()
+        await fulfillment(of: [finished], timeout: 2)
         XCTAssertEqual(events, ["lease", "schedule", "cancel"])
     }
 

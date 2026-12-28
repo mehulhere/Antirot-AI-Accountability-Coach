@@ -91,7 +91,7 @@ Before binding the HTTP listener, startup runs ordered, versioned migrations rec
 - Existing installations without a migration ledger are baselined only when the complete required v1 schema exists; partial schemas stop startup with the missing objects listed.
 - Once all versions are recorded, later restarts perform no schema work.
 - The v2 migration idempotently queues one current-version index job for canonical memory that has no matching active index generation.
-- Remote PostgreSQL hosts use verified system-root TLS; only loopback and Unix-socket databases use `NoTls`.
+- If any PostgreSQL `host` or `hostaddr` is remote, the pool requires TLS even with `sslmode=disable` and verifies the certificate against the bundled WebPKI roots using `host` (or the IP when only `hostaddr` is set), while local-only loopback and Unix-socket pools retain `NoTls`.
 
 ## Limits And Derived Workers
 

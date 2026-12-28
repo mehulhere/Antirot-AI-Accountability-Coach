@@ -38,8 +38,11 @@ struct CoachStage: View {
             .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }
         .accessibilityHidden(true)
-        .onAppear {
+        .task(id: reduceMotion ? 0 : (isThinking ? 1 : 2)) {
+            motionPhase = false
             guard !reduceMotion else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: isThinking ? 1.1 : 3.2).repeatForever(autoreverses: true)) {
                 motionPhase = true
             }

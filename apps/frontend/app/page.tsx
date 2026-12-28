@@ -116,6 +116,7 @@ type SessionAction = {
 };
 
 type GoogleAuthBackendResponse = {
+    ok: boolean;
     deviceToken: string;
     deviceId: string;
     userId: string;
@@ -330,6 +331,7 @@ export default function AntirotLabPage() {
     const [busy, setBusy] = useState(false);
     const [recording, setRecording] = useState(false);
     const [autoSpeak, setAutoSpeak] = useState(true);
+    const autoSpeakRef = useRef(autoSpeak);
     const [messages, setMessages] = useState<ChatMessage[]>(() => [...initialMessages]);
     const [draft, setDraft] = useState("");
     const [onboardingName, setOnboardingName] = useState("");
@@ -368,6 +370,7 @@ export default function AntirotLabPage() {
     const pendingTranscriptResultsRef = useRef(new Map<number, SpeechTranscriptResult>());
     const speechInFlightRef = useRef(0);
     const conversationRef = useRef<AbortController | null>(null);
+    const sessionRef = useRef<{ token: string; deviceId: string | null } | null>(null);
     const healthRequestRef = useRef<AbortController | null>(null);
     const snapshotRequestRef = useRef(0);
     const alarmRequestRef = useRef(0);
@@ -395,8 +398,13 @@ export default function AntirotLabPage() {
     );
 
     useEffect(() => {
+        const checkSession = () => {
+            if (sessionRef.current && !sessionMatches()) retireChangedSession();
+        };
+        window.addEventListener("storage", checkSession);
         void bootLab();
         return () => {
+            window.removeEventListener("storage", checkSession);
             healthRequestRef.current?.abort();
             retireConversation();
         };
@@ -440,7 +448,7 @@ export default function AntirotLabPage() {
                 text: "signin_with",
                 width: 260
             });
-            setGoogleStatus((current) => current === "Google web sign-in not loaded." ? "Google button ready." : current);
+            setGoogleStatus((current) => current === "Google web sign-in not loaded." || current === "Google script failed to load." ? "Google button ready." : current);
         }
 
         if (window.google) {
@@ -461,6 +469,7 @@ export default function AntirotLabPage() {
         script.dataset.antirotGoogleSignin = "true";
         script.addEventListener("load", renderGoogleButton, { once: true });
         script.addEventListener("error", () => {
+            script.remove();
             setGoogleStatus("Google script failed to load.");
             setGoogleResult("The browser could not load https://accounts.google.com/gsi/client.");
         }, { once: true });
@@ -481,6 +490,22 @@ export default function AntirotLabPage() {
 
     function toggleSection(key: string) {
         setOpenSections((current) => ({ ...current, [key]: !current[key] }));
+    }
+
+    function sectionHeader(key: string, title: string) {
+        return (
+            <div className="panel-section-header">
+                <h3>
+                    <button type="button" aria-expanded={openSections[key]} onClick={() => toggleSection(key)}
+                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%",
+                            background: "transparent", border: 0, font: "inherit", letterSpacing: "inherit",
+                            textTransform: "inherit", color: "inherit", cursor: "pointer" }}>
+                        {title}
+                        <ChevronRight size={12} className={`toggle-icon${openSections[key] ? " open" : ""}`} />
+                    </button>
+                </h3>
+            </div>
+        );
     }
 
     // ─── Backend logic (unchanged) ────────────────────────────────
@@ -517,11 +542,27 @@ export default function AntirotLabPage() {
                 ""
             );
             if (signal.aborted) return;
+            if (!sessionMatches()) {
+                retireChangedSession();
+                return;
+            }
+            if (!result?.ok || ![result.deviceId, result.deviceToken, result.userId].every(value => typeof value === "string" && value.trim())) {
+                throw new Error("Invalid sign-in response.");
+            }
+            const previousId = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+            window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, result.deviceId);
+            try {
+                window.localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, result.deviceToken);
+            } catch (error) {
+                if (previousId === null) window.localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
+                else window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, previousId);
+                throw error;
+            }
+            window.localStorage.removeItem(ONBOARDING_NAME_STORAGE_KEY);
+            window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
             clearConversation();
             setMessages([...initialMessages]);
             setMemoryContent("Loading memory…");
-            window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, result.deviceId);
-            window.localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, result.deviceToken);
             setLastError("");
             setTestMode("ok");
             setGoogleStatus("Backend Google login succeeded.");
@@ -602,11 +643,30 @@ export default function AntirotLabPage() {
     function conversationSignal() {
         if (!conversationRef.current || conversationRef.current.signal.aborted) {
             conversationRef.current = new AbortController();
+            sessionRef.current = {
+                token: currentDeviceToken(),
+                deviceId: window.localStorage.getItem(DEVICE_ID_STORAGE_KEY)
+            };
         }
         return conversationRef.current.signal;
     }
 
+    function sessionMatches() {
+        return sessionRef.current?.token === currentDeviceToken()
+            && sessionRef.current.deviceId === window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    }
+
+    function retireChangedSession() {
+        clearConversation();
+        setTestMode("idle");
+        setMessages([...initialMessages]);
+        setMemoryContent("Session changed. Reload to load account memory.");
+        setGoogleStatus("Browser session changed.");
+        setGoogleResult("Reload to use the current browser session.");
+    }
+
     function retireConversation() {
+        sessionRef.current = null;
         conversationRef.current?.abort();
         vadStreamRef.current?.getTracks().forEach((track) => track.stop());
         vadStreamRef.current = null;
@@ -619,7 +679,7 @@ export default function AntirotLabPage() {
         audioUrlsRef.current.clear();
     }
 
-    function clearConversation() {
+    function clearConversation(keepOnboarding = false) {
         retireConversation();
         vadStartingRef.current = false;
         vadStoppingRef.current = false;
@@ -637,20 +697,37 @@ export default function AntirotLabPage() {
         setRecording(false);
         setDraft("");
         setLastError("");
-        setOnboardingName("");
-        setNamePromptSent(false);
+        if (!keepOnboarding) {
+            setOnboardingName("");
+            setNamePromptSent(false);
+        }
         setSpeechStatus("VAD speech chunks ready.");
         setIsReporting(false);
         setReportStatus("Report captures the last 30 minutes.");
-        window.localStorage.removeItem(ONBOARDING_NAME_STORAGE_KEY);
-        window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
     }
 
     async function labJson<T>(path: string, init: RequestInit, signal: AbortSignal): Promise<T> {
         try {
-            return await backendJson<T>(path, { ...init, signal });
+            signal.throwIfAborted();
+            const session = sessionRef.current;
+            if (!session || !sessionMatches()) {
+                retireChangedSession();
+                throw new Error("Browser session changed.");
+            }
+            const result = await backendJson<T>(path, { ...init, signal }, session.token);
+            if (!signal.aborted && !sessionMatches()) {
+                retireChangedSession();
+                throw new Error("Browser session changed.");
+            }
+            return result;
         } catch (error) {
             if (!signal.aborted && error instanceof BackendError && error.status === 401) {
+                if (!sessionMatches()) {
+                    retireChangedSession();
+                    throw error;
+                }
+                window.localStorage.removeItem(ONBOARDING_NAME_STORAGE_KEY);
+                window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
                 window.localStorage.removeItem(DEVICE_ID_STORAGE_KEY);
                 window.localStorage.removeItem(DEVICE_TOKEN_STORAGE_KEY);
                 clearConversation();
@@ -666,7 +743,11 @@ export default function AntirotLabPage() {
     }
 
     async function resetBrowserConversation() {
-        clearConversation();
+        if (sessionRef.current && !sessionMatches()) {
+            retireChangedSession();
+            return;
+        }
+        clearConversation(true);
         recordEvent("button.resetConversation", "Reset browser conversation pressed.");
         setMemoryContent("Local conversation reset. Server memory was preserved.");
         setMessages([...initialMessages, {
@@ -720,8 +801,8 @@ export default function AntirotLabPage() {
         if (!currentDeviceToken()) return;
         loadDiagnostics();
         await Promise.allSettled([
-            loadSnapshot(signal).then(() => {
-                if (!signal.aborted) return loadMemory(selectedMemoryRef.current, signal);
+            loadSnapshot(signal).then((fresh) => {
+                if (!signal.aborted && fresh !== undefined) return loadMemory(selectedMemoryRef.current, signal, fresh);
             }),
             loadPendingAlarms(signal)
         ]);
@@ -732,12 +813,19 @@ export default function AntirotLabPage() {
         try {
             const next = await labJson<Snapshot>("/v1/state", {}, signal);
             if (signal.aborted || request !== snapshotRequestRef.current) return;
+            if (!next || (next.runtimeState !== null && typeof next.runtimeState?.state !== "string") ||
+                (next.runtimeState?.sourceTool != null && typeof next.runtimeState.sourceTool !== "string") ||
+                (next.todayWorkLogKey != null && typeof next.todayWorkLogKey !== "string")) {
+                throw new Error("Invalid account state response.");
+            }
             setSnapshot(next);
             setTestMode("ok");
             trackSnapshotChange("state refresh", next);
+            return true;
         } catch (error) {
             if (signal.aborted || request !== snapshotRequestRef.current) return;
             recordFallback("runtime snapshot refresh failed", error, "the last known state remains visible");
+            return false;
         }
     }
 
@@ -749,6 +837,10 @@ export default function AntirotLabPage() {
             const alarms = await labJson<PendingAlarm[]>(
                 `/v1/alarms/pending?deviceId=${encodeURIComponent(deviceId)}&preview=true&limit=200`, {}, signal
             );
+            if (!Array.isArray(alarms) || !alarms.every(alarm =>
+                typeof alarm?.id === "string" && typeof alarm.kind === "string" &&
+                typeof alarm.severity === "string" && (alarm.title == null || typeof alarm.title === "string")
+            )) throw new Error("Invalid pending alarm response.");
             if (!signal.aborted && request === alarmRequestRef.current) setPendingAlarms(alarms);
         } catch (error) {
             if (signal.aborted || request !== alarmRequestRef.current) return;
@@ -767,9 +859,11 @@ export default function AntirotLabPage() {
         void loadMemory(key, conversationSignal());
     }
 
-    async function loadMemory(key: string, signal: AbortSignal) {
+    async function loadMemory(key: string, signal: AbortSignal, freshState?: boolean) {
         const request = ++memoryRequestRef.current;
-        const targetKey = memoryTargetKey(key);
+        if (key === "work" && freshState === undefined) freshState = !!(await loadSnapshot(signal));
+        if (signal.aborted || request !== memoryRequestRef.current || key !== selectedMemoryRef.current) return;
+        const targetKey = key === "work" && !freshState ? undefined : memoryTargetKey(key);
         if (!targetKey) {
             setMemoryContent("Refresh the account state to load today’s work log.");
             return;
@@ -779,6 +873,7 @@ export default function AntirotLabPage() {
         try {
             const memory = await labJson<MemoryResponse>(`/v1/memory/${encodeURIComponent(targetKey)}`, {}, signal);
             if (!isCurrent()) return;
+            if (typeof memory?.content !== "string") throw new Error("Invalid memory response.");
             setMemoryContent(memory.content || "# Empty\n");
             trackMemoryObservation(targetKey, memory.content || "# Empty\n", "memory tab load");
         } catch (error) {
@@ -797,6 +892,10 @@ export default function AntirotLabPage() {
             return;
         }
         const signal = conversationSignal();
+        if (Array.from(trimmed).length > 12_000) {
+            handleError(new Error("Messages can contain at most 12,000 characters."), "Coach chat failed");
+            return;
+        }
         const requestId = crypto.randomUUID();
         const visible = actionLabel ?? trimmed;
         setBusy(true);
@@ -809,14 +908,17 @@ export default function AntirotLabPage() {
                 body: JSON.stringify({ message: trimmed, requestId })
             }, signal);
             if (signal.aborted) return;
+            if (typeof reply?.reply !== "string" || !reply.ok) throw new Error("Invalid chat response.");
             recordEvent("llm.reply", "Coach LLM reply received.", reply.reply);
             pushMessage("coach", reply.reply);
-            if (autoSpeak) {
-                void speakText(reply.reply);
+            if (autoSpeakRef.current) {
+                void speakText(reply.reply, true);
             }
             await refreshAll();
         } catch (error) {
-            if (!signal.aborted) handleError(error, "Coach chat failed");
+            if (signal.aborted) return;
+            if (!actionLabel) setDraft(current => current || text);
+            handleError(error, "Coach chat failed");
         } finally {
             if (!signal.aborted) setBusy(false);
         }
@@ -830,27 +932,37 @@ export default function AntirotLabPage() {
     async function submitOnboarding(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         const signal = conversationSignal();
+        if (!sessionMatches()) {
+            retireChangedSession();
+            return;
+        }
         const name = onboardingName.trim();
         if (!name) {
             return;
         }
+        if (Array.from(name).length > 120) {
+            setLastError("Name must be at most 120 characters.");
+            return;
+        }
+        setLastError("");
         recordEvent("onboarding.name", `Onboarding name submitted: ${name}`);
-        window.localStorage.setItem(ONBOARDING_NAME_STORAGE_KEY, name);
         setBusy(true);
         try {
+            window.localStorage.setItem(ONBOARDING_NAME_STORAGE_KEY, name);
             const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
             const response = await labJson<{ ok: boolean; name: string; timezone: string; reply: string }>("/v1/profile/onboarding", {
                 method: "POST",
                 body: JSON.stringify({ name, timezone })
             }, signal);
             if (signal.aborted) return;
+            if (!response?.ok || typeof response.reply !== "string") throw new Error("Invalid onboarding response.");
             window.localStorage.setItem(ONBOARDING_NAME_SENT_STORAGE_KEY, "true");
             setNamePromptSent(true);
             pushMessage("coach", response.reply);
             await refreshAll();
         } catch (error) {
             if (signal.aborted) return;
-            window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
+            if (sessionMatches()) window.localStorage.removeItem(ONBOARDING_NAME_SENT_STORAGE_KEY);
             setNamePromptSent(false);
             handleError(error, "Onboarding profile failed");
         } finally {
@@ -940,6 +1052,7 @@ export default function AntirotLabPage() {
                 onVADMisfire: () => {
                     if (signal.aborted) return;
                     clearVadHardStop();
+                    if (vadBufferSecondsRef.current >= VAD_MIN_UPLOAD_SECONDS) scheduleVadFlush(utils.encodeWAV);
                     setSpeechStatus("Ignored a very short voice blip.");
                     recordEvent("voice.misfire", "Ignored a very short voice blip.");
                 },
@@ -988,6 +1101,7 @@ export default function AntirotLabPage() {
             await flushVadBufferFromPackage(reason, signal);
             if (signal.aborted) return;
             if (speechInFlightRef.current === 0) setSpeechStatus("VAD stopped.");
+            else updateSpeechStatus();
         } catch (error) {
             if (!signal.aborted) handleError(error, "Voice capture failed");
         } finally {
@@ -1150,7 +1264,7 @@ export default function AntirotLabPage() {
         }
     }
 
-    async function speakText(text: string) {
+    async function speakText(text: string, automatic = false) {
         const clean = text.trim();
         if (!clean) {
             return;
@@ -1161,9 +1275,9 @@ export default function AntirotLabPage() {
         try {
             const response = await labJson<{ ok: boolean; audioBase64: string; contentType?: string }>("/v1/speech/synthesize", {
                 method: "POST",
-                body: JSON.stringify({ text: clean.slice(0, 1200) })
+                body: JSON.stringify({ text: Array.from(clean).slice(0, 1200).join("") })
             }, signal);
-            if (!isCurrent()) return;
+            if (!isCurrent() || (automatic && !autoSpeakRef.current)) return;
             await playAudio(`data:${response.contentType ?? "audio/mpeg"};base64,${response.audioBase64}`);
             if (isCurrent()) recordEvent("speech.synthesize.success", `TTS playback started (${response.contentType ?? "audio/mpeg"}).`);
         } catch (error) {
@@ -1198,6 +1312,7 @@ export default function AntirotLabPage() {
             try {
                 const memory = await labJson<MemoryResponse>(`/v1/memory/${encodeURIComponent(key)}`, {}, signal);
                 if (signal.aborted) break;
+                if (typeof memory?.content !== "string") throw new Error("Invalid memory response.");
                 const content = memory.content || "# Empty\n";
                 const previous = memorySnapshotsRef.current.get(key);
                 const summary = previous === undefined
@@ -1211,7 +1326,7 @@ export default function AntirotLabPage() {
                     ...(previous !== undefined ? { previous } : {}),
                     summary
                 });
-                trackMemoryObservation(key, content, "report capture");
+
             } catch (error) {
                 if (signal.aborted) break;
                 rows.push({
@@ -1256,7 +1371,9 @@ export default function AntirotLabPage() {
             row.previous !== undefined && row.previous !== row.content
                 ? `\nBefore:\n\`\`\`md\n${row.previous}\n\`\`\`\n\nAfter:\n\`\`\`md\n${row.content}\n\`\`\``
                 : `\n\`\`\`text\n${row.content}\n\`\`\``
-        ].join("\n")).join("\n\n") || "No memory file changed after this frontend session started.";
+        ].join("\n")).join("\n\n") || (events.some(event => event.kind === "memory.changed")
+            ? "Earlier memory changes are recorded in the event timeline."
+            : "No new differences from the last observed memory snapshots.");
         const observedMemoryKeys = memoryRows.map((row) => `${row.key}.md`).join(", ") || "none";
 
         return [
@@ -1321,13 +1438,30 @@ export default function AntirotLabPage() {
         const startedAt = new Date();
         recordEvent("button.report", "Report button pressed.");
         setIsReporting(true);
+        let reportMarkdown = "";
         setReportStatus("Building report...");
         try {
             const windowStart = reportWindowStartIso(startedAt);
             const memoryRows = await loadReportMemorySnapshots(signal);
             if (signal.aborted) return;
             const windowEvents = reportEventsRef.current.filter(({ at }) => at >= windowStart && at <= startedAt.toISOString());
-            const reportMarkdown = buildReportMarkdown(windowEvents, memoryRows, startedAt);
+            reportMarkdown = buildReportMarkdown(windowEvents, memoryRows, startedAt);
+            const events = windowEvents.slice(-1000).map(({ at, kind, summary, detail }) => ({
+                at, kind, summary, detail
+            }));
+            // Leave space for the Markdown and envelope under the JSON body limit.
+            let eventBytes = 0;
+            for (let i = events.length - 1; i >= 0; i--) {
+                eventBytes += new Blob([JSON.stringify(events[i])]).size + 1;
+                if (eventBytes > 500_000) {
+                    events.splice(0, i + 1);
+                    break;
+                }
+            }
+            const limited = events.length < windowEvents.length || reportMarkdown.length > 250_000;
+            const savedMarkdown = limited
+                ? reportMarkdown.slice(0, 249_950).replace(/[\uD800-\uDBFF]$/, "") + "\n[Report limited for server storage.]"
+                : reportMarkdown;
             setReportStatus("Saving report to backend...");
             const saved = await labJson<CreateReportResponse>("/v1/reports", {
                 method: "POST",
@@ -1336,36 +1470,49 @@ export default function AntirotLabPage() {
                     title: "Frontend lab flow report",
                     windowStart,
                     windowEnd: startedAt.toISOString(),
-                    reportMarkdown,
-                    events: windowEvents.map(({ at, kind, summary, detail }) => ({
-                        at,
-                        kind,
-                        summary,
-                        detail
-                    }))
+                    reportMarkdown: savedMarkdown,
+                    events
                 })
             }, signal);
 
             if (signal.aborted) return;
+            if (!saved?.ok || typeof saved.reportId !== "string" || !saved.reportId) throw new Error("Invalid report save response.");
+            for (const row of memoryRows) {
+                if (row.summary !== "Load failed during report capture." &&
+                    memorySnapshotsRef.current.get(row.key) === row.previous) {
+                    trackMemoryObservation(row.key, row.content, "report capture");
+                }
+            }
             setReportStatus("Copying report to clipboard...");
             try {
                 await copyTextToClipboard(reportMarkdown);
                 if (signal.aborted) return;
                 recordEvent("report.saved", `Report saved and copied. id=${saved.reportId}`);
-                setReportStatus(`Report copied and saved: ${saved.reportId}`);
+                setReportStatus(`${limited ? "Full report copied, limited report saved" : "Report copied and saved"}: ${saved.reportId}`);
                 pushMessage("system", `Report copied to clipboard and saved as ${saved.reportId}.`);
             } catch (clipboardError) {
                 if (signal.aborted) return;
                 const copyMessage = clipboardError instanceof Error ? clipboardError.message : "Clipboard copy failed.";
                 recordEvent("report.copyFailed", `Report saved but clipboard copy failed. id=${saved.reportId}`, copyMessage);
-                setReportStatus(`Report saved as ${saved.reportId}, but clipboard copy failed.`);
+                setReportStatus(`${limited ? "Limited report" : "Report"} saved as ${saved.reportId}, but clipboard copy failed.`);
                 pushMessage("system", `Report saved as ${saved.reportId}, but clipboard copy failed: ${copyMessage}`);
             }
         } catch (error) {
             if (signal.aborted) return;
             const message = error instanceof Error ? error.message : "Report failed";
             recordEvent("report.failed", `Report failed: ${message}`);
-            setReportStatus(`Report failed: ${message}`);
+            let exportStatus = "";
+            if (reportMarkdown) {
+                try {
+                    await copyTextToClipboard(reportMarkdown);
+                    exportStatus = " Report copied to clipboard.";
+                } catch (clipboardError) {
+                    const reason = clipboardError instanceof Error ? clipboardError.message : "Copy unavailable.";
+                    exportStatus = ` Clipboard copy also failed: ${reason}`;
+                }
+            }
+            if (signal.aborted) return;
+            setReportStatus(`Report failed: ${message}${exportStatus}`);
             handleError(error, "Report failed");
         } finally {
             if (!signal.aborted) setIsReporting(false);
@@ -1389,6 +1536,7 @@ export default function AntirotLabPage() {
                             onChange={(event) => setOnboardingName(event.target.value)}
                             placeholder="Name"
                         />
+                        {lastError && <p role="alert">{lastError}</p>}
                         <button className="primary-btn" type="submit" disabled={busy || !onboardingName.trim()}>
                             {busy ? <Loader2 className="spinner" size={16} /> : null}
                             Continue
@@ -1479,7 +1627,7 @@ export default function AntirotLabPage() {
                         </div>
                     ) : null}
 
-                    {recording ? (
+                    {recording || speechInFlightRef.current > 0 ? (
                         <div className="composer-hint">{speechStatus}</div>
                     ) : null}
 
@@ -1513,10 +1661,7 @@ export default function AntirotLabPage() {
                 <div className="side-panel">
                     {/* Controls */}
                     <div className="panel-section">
-                        <div className="panel-section-header" onClick={() => toggleSection("controls")}>
-                            <h3>Lab Controls</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.controls ? " open" : ""}`} />
-                        </div>
+                        {sectionHeader("controls", "Lab Controls")}
                         {openSections.controls ? (
                             <div className="panel-section-body">
                                 <div className="lab-controls">
@@ -1536,7 +1681,10 @@ export default function AntirotLabPage() {
                                             <input
                                                 type="checkbox"
                                                 checked={autoSpeak}
-                                                onChange={(event) => setAutoSpeak(event.target.checked)}
+                                                onChange={(event) => {
+                                                    autoSpeakRef.current = event.target.checked;
+                                                    setAutoSpeak(event.target.checked);
+                                                }}
                                             />
                                             <span className="toggle-track" />
                                         </label>
@@ -1549,10 +1697,7 @@ export default function AntirotLabPage() {
 
                     {/* Memory */}
                     <div className="panel-section">
-                        <div className="panel-section-header" onClick={() => toggleSection("memory")}>
-                            <h3>Memory</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.memory ? " open" : ""}`} />
-                        </div>
+                        {sectionHeader("memory", "Memory")}
                         {openSections.memory ? (
                             <div className="panel-section-body">
                                 <div className="memory-tabs">
@@ -1575,10 +1720,7 @@ export default function AntirotLabPage() {
 
                     {/* Alarms */}
                     <div className="panel-section">
-                        <div className="panel-section-header" onClick={() => toggleSection("alarms")}>
-                            <h3>Pending Alarms</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.alarms ? " open" : ""}`} />
-                        </div>
+                        {sectionHeader("alarms", "Pending Alarms")}
                         {openSections.alarms ? (
                             <div className="panel-section-body">
                                 {visiblePendingAlarms.length === 0 ? (
@@ -1605,10 +1747,7 @@ export default function AntirotLabPage() {
 
                     {/* Diagnostics */}
                     <div className="panel-section">
-                        <div className="panel-section-header" onClick={() => toggleSection("diagnostics")}>
-                            <h3>Diagnostics</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.diagnostics ? " open" : ""}`} />
-                        </div>
+                        {sectionHeader("diagnostics", "Diagnostics")}
                         {openSections.diagnostics ? (
                             <div className="panel-section-body">
                                 <div className="diagnostics-grid">
@@ -1633,10 +1772,7 @@ export default function AntirotLabPage() {
 
                     {/* Google */}
                     <div className="panel-section" id="google-login">
-                        <div className="panel-section-header" onClick={() => toggleSection("google")}>
-                            <h3>Google Login Test</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.google ? " open" : ""}`} />
-                        </div>
+                        {sectionHeader("google", "Google Login Test")}
                         {openSections.google ? (
                             <div className="panel-section-body">
                                 <div className="google-section">
@@ -1650,10 +1786,7 @@ export default function AntirotLabPage() {
 
                     {/* Report */}
                     <div className="panel-section">
-                        <div className="panel-section-header" onClick={() => toggleSection("report")}>
-                            <h3>Session Report</h3>
-                            <ChevronRight size={12} className={`toggle-icon${openSections.report ? " open" : ""}`} />
-                        </div>
+                        {sectionHeader("report", "Session Report")}
                         {openSections.report ? (
                             <div className="panel-section-body">
                                 <div className="report-section">

@@ -5,7 +5,8 @@ struct MemoryFilesView: View {
     @EnvironmentObject private var settings: SettingsStore
 
     @State private var selectedKey = DiagnosticsReporter.memoryKeys.first ?? "tasks"
-    @State private var content = "Select a markdown file."
+    @State private var content: String?
+    @State private var loadRevision = 0
     @State private var statusText = "Ready"
     @State private var isLoading = false
 
@@ -19,6 +20,7 @@ struct MemoryFilesView: View {
                 HStack(spacing: 8) {
                     ForEach(DiagnosticsReporter.memoryKeys, id: \.self) { key in
                         Button {
+                            content = nil
                             selectedKey = key
                             Task { await loadSelectedFile() }
                         } label: {
@@ -64,6 +66,7 @@ struct MemoryFilesView: View {
                 .disabled(isLoading)
 
                 Button {
+                    guard let content else { return }
                     UIPasteboard.general.string = content
                     statusText = "Copied \(selectedKey).md"
                 } label: {
@@ -72,11 +75,12 @@ struct MemoryFilesView: View {
                         .background(Color.arElevated, in: RoundedRectangle(cornerRadius: 4))
                 }
                 .buttonStyle(.plain)
+                .disabled(isLoading || content == nil)
             }
             .padding(.horizontal, 20)
 
             ScrollView(.vertical, showsIndicators: true) {
-                Text(content)
+                Text(content == "" ? "Empty file" : content ?? "")
                     .font(.system(size: 13, design: .monospaced))
                     .foregroundStyle(.arTextPrimary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -97,15 +101,20 @@ struct MemoryFilesView: View {
     }
 
     private func loadSelectedFile() async {
+        loadRevision += 1
+        let revision = loadRevision
+        let key = selectedKey
+        content = nil
         isLoading = true
         statusText = "Loading..."
         do {
-            let memory = try await client.fetchMemory(key: selectedKey)
-            content = memory.content.isEmpty ? "# Empty\n" : memory.content
-            statusText = "Loaded \(selectedKey).md"
+            let memory = try await client.fetchMemory(key: key)
+            guard revision == loadRevision, selectedKey == key else { return }
+            content = memory.content
+            statusText = "Loaded \(key).md"
         } catch {
-            content = "Failed to load \(selectedKey).md\n\n\(error.localizedDescription)"
-            statusText = "Load failed"
+            guard revision == loadRevision, selectedKey == key else { return }
+            statusText = "Load failed: \(error.localizedDescription)"
         }
         isLoading = false
     }

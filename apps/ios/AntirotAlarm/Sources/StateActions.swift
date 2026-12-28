@@ -195,3 +195,44 @@ enum CoachStateActions {
         }
     }
 }
+
+// Home and Daily Plan share one in-flight Done action for the signed-in session.
+@MainActor
+final class TaskCompletionAction: ObservableObject {
+    @Published private(set) var isBusy = false
+
+    func send(message: String, settings: SettingsStore, coach: CoachViewModel) async {
+        guard coach.isSessionActive, !isBusy, !coach.isSending else { return }
+        isBusy = true
+        defer { isBusy = false }
+        let client = APIClient(baseURL: settings.baseURL, apiToken: settings.apiToken)
+        let deviceId = settings.deviceId
+        if settings.autoSnapshotOnStop {
+            await saveStopSnapshot(deviceId: deviceId, client: client, coach: coach)
+        }
+        guard coach.isSessionActive else { return }
+        await coach.send(message, client: client)
+        await coach.refreshRuntimeState(client: client, deviceId: deviceId)
+    }
+
+    private func saveStopSnapshot(deviceId: String, client: APIClient, coach: CoachViewModel) async {
+        do {
+            let response = try await client.createMemorySnapshot(CreateMemorySnapshotRequest(
+                deviceId: deviceId,
+                title: "Before stop",
+                reason: "auto_stop_ios"
+            ))
+            coach.recordDiagnosticEvent(
+                kind: "memory_snapshot.auto_saved",
+                summary: "Memory snapshot saved before stop.",
+                detail: response.snapshot.id
+            )
+        } catch {
+            coach.recordDiagnosticEvent(
+                kind: "memory_snapshot.auto_save_failed",
+                summary: "Memory snapshot before stop failed.",
+                detail: error.localizedDescription
+            )
+        }
+    }
+}
